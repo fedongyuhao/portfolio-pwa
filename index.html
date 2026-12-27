@@ -1172,6 +1172,93 @@ const calc = {
       annualReturn = Math.pow(currentTotal / baseline.total, 365 / days) - 1;
     }
     return { yearReturn, yearReturnPercent, annualReturn, annualDays: days };
+  },
+
+  /**
+   * 历年收益拆分 + 自建账以来的累计复合年化 (CAGR)
+   */
+  calcYearlyReturns(snapshots, currentTotal) {
+    const sorted = [...(snapshots || [])]
+      .filter(s => s && s.date && typeof s.total === 'number' && !isNaN(s.total) && s.total > 0)
+      .sort((a, b) => a.date.localeCompare(b.date));
+    if (sorted.length === 0 || !currentTotal || currentTotal <= 0) {
+      return { cumulative: null, years: [] };
+    }
+
+    const today = util.formatDate(new Date());
+    const currentYear = new Date().getFullYear();
+
+    // 1. 累计收益 & 累计年化 (CAGR)
+    const first = sorted[0];
+    const totalDays = Math.round((new Date(today) - new Date(first.date)) / 86400000);
+    const totalRet = currentTotal - first.total;
+    const totalRetPct = totalRet / first.total;
+    const totalAnnual = totalDays >= 14
+      ? Math.pow(currentTotal / first.total, 365 / totalDays) - 1
+      : null;
+
+    const cumulative = {
+      startDate: first.date,
+      endDate: today,
+      days: totalDays,
+      ret: totalRet,
+      retPct: totalRetPct,
+      annualReturn: totalAnnual
+    };
+
+    // 2. 逐年收益拆分（按年份倒序）
+    const yearSet = new Set([currentYear]);
+    sorted.forEach(s => {
+      const y = parseInt((s.date || '').slice(0, 4), 10);
+      if (!isNaN(y)) yearSet.add(y);
+    });
+    const yearList = Array.from(yearSet).sort((a, b) => b - a);
+
+    const years = [];
+    yearList.forEach(y => {
+      const yearStart = `${y}-01-01`;
+      const yearEnd = `${y}-12-31`;
+
+      let prevSnap = null;
+      const yearSnaps = [];
+      for (let i = 0; i < sorted.length; i++) {
+        const s = sorted[i];
+        if (s.date < yearStart) prevSnap = s;
+        else if (s.date <= yearEnd) yearSnaps.push(s);
+      }
+
+      const startSnap = prevSnap || yearSnaps[0];
+      const endSnap = (y === currentYear)
+        ? { date: today, total: currentTotal }
+        : yearSnaps[yearSnaps.length - 1];
+
+      if (!startSnap || !endSnap || startSnap.total <= 0 || startSnap.date >= endSnap.date) return;
+
+      const ret = endSnap.total - startSnap.total;
+      const retPct = ret / startSnap.total;
+      const days = Math.round((new Date(endSnap.date) - new Date(startSnap.date)) / 86400000);
+      const isFullYear = (y < currentYear) && !!prevSnap;
+      let annualReturn = null;
+      if (isFullYear) {
+        annualReturn = retPct;
+      } else if (days >= 14 && endSnap.total > 0) {
+        annualReturn = Math.pow(endSnap.total / startSnap.total, 365 / days) - 1;
+      }
+
+      years.push({
+        year: y,
+        isCurrent: y === currentYear,
+        isFullYear,
+        startDate: startSnap.date,
+        endDate: endSnap.date,
+        days,
+        ret,
+        retPct,
+        annualReturn
+      });
+    });
+
+    return { cumulative, years };
   }
 };
 /**
@@ -1451,6 +1538,7 @@ document.getElementById('tab-bar').addEventListener('click', e => {
 const dashboardPage = {
   _data: {},
   _range: 'all', // '1m' | '3m' | 'ytd' | 'all'
+  _showYearly: false,
   _chartPoints: [],
 
   render() {
@@ -1460,6 +1548,7 @@ const dashboardPage = {
     const optionPrices = storage.getOptionPrices();
     const result = calc.calcTotalAsset(data.cash, data.stocks, data.options, rates, optionPrices);
     const yearInfo = calc.calcYearReturn(data.snapshots, result.total);
+    const yearlyInfo = calc.calcYearlyReturns(data.snapshots, result.total);
     const allocation = calc.calcAllocation(result.cashTotal, result.stockTotal, result.optionTotal, result.openSellLiability);
     const holdings = calc.calcHoldingPercent(data.stocks, data.options, data.dividends, rates, result.total);
 
@@ -1548,13 +1637,52 @@ const dashboardPage = {
         '<span class="money-small ' + optUnrealClass + '">' + optUnrealSign + util.formatMoney(result.optionUnrealizedPnl, 'CNY') + '</span></div>'
       : '';
 
+    let yearlySectionHtml = '';
+    if (yearlyInfo.years.length > 0) {
+      const cum = yearlyInfo.cumulative;
+      const cumCls = (cum.ret || 0) >= 0 ? 'up' : 'down';
+      const cumAnnText = cum.annualReturn !== null ? (' · 累计年化 ' + util.formatPercent(cum.annualReturn)) : '';
+      const cumRow = '<div class="holding-item" style="padding:8px 0">' +
+        '<div class="flex-col"><span style="font-size:13px;font-weight:600">自建账累计</span>' +
+        '<span style="font-size:11px;color:var(--text-secondary)">' + cum.startDate + ' 至今（' + cum.days + '天）</span></div>' +
+        '<div class="flex-col" style="align-items:flex-end">' +
+        '<span style="font-size:13px;font-weight:600" class="' + cumCls + '">' + util.formatMoney(cum.ret, 'CNY') + ' (' + util.formatPercent(cum.retPct) + ')</span>' +
+        (cumAnnText ? '<span style="font-size:11px;color:var(--text-secondary)">' + cumAnnText.slice(3) + '</span>' : '') +
+        '</div></div>';
+
+      const yearRows = yearlyInfo.years.map(y => {
+        const cls = y.ret >= 0 ? 'up' : 'down';
+        const subText = y.isFullYear
+          ? '全年'
+          : (y.startDate.slice(5) + ' ~ ' + y.endDate.slice(5) + ' · ' + y.days + '天');
+        const annText = y.isFullYear
+          ? '全年收益'
+          : (y.annualReturn !== null ? '折算年化 ' + util.formatPercent(y.annualReturn) : '满14天展示年化');
+        return '<div class="holding-item" style="padding:8px 0">' +
+          '<div class="flex-col"><span style="font-size:13px;font-weight:600">' + y.year + '年' + (y.isCurrent ? ' <span class="badge badge-open" style="font-size:10px;padding:1px 5px">今年</span>' : '') + '</span>' +
+          '<span style="font-size:11px;color:var(--text-secondary)">' + subText + '</span></div>' +
+          '<div class="flex-col" style="align-items:flex-end">' +
+          '<span style="font-size:13px;font-weight:600" class="' + cls + '">' + util.formatMoney(y.ret, 'CNY') + ' (' + util.formatPercent(y.retPct) + ')</span>' +
+          '<span style="font-size:11px;color:var(--text-secondary)">' + annText + '</span>' +
+          '</div></div>';
+      }).join('');
+
+      yearlySectionHtml = '<div style="margin-top:10px;padding-top:8px;border-top:0.5px solid var(--border)">' +
+        '<div class="flex-between" style="cursor:pointer" onclick="dashboardPage.toggleYearly()">' +
+        '<span style="font-size:12px;color:var(--accent);font-weight:500">历年收益与年化（共 ' + yearlyInfo.years.length + ' 年）</span>' +
+        '<span style="font-size:12px;color:var(--text-secondary)">' + (this._showYearly ? '收起 ▲' : '展开 ▼') + '</span>' +
+        '</div>' +
+        (this._showYearly ? ('<div style="margin-top:6px">' + cumRow + yearRows + '</div>') : '') +
+        '</div>';
+    }
+
     return '<div class="page-header">持仓全景</div>' +
       '<div class="card">' +
       '<div class="card-title">总资产 (CNY)</div>' +
       '<div class="money-large">' + util.formatMoney(result.total, 'CNY') + '</div>' +
       '<div class="flex-between" style="margin-top:8px;align-items:flex-start"><div class="flex-col">' +
       '<span style="font-size:11px;color:var(--text-secondary)">当年收益</span>' +
-      yearReturnDisplay + '</div>' + optUnrealHtml + '</div></div>' +
+      yearReturnDisplay + '</div>' + optUnrealHtml + '</div>' + yearlySectionHtml + '</div>' +
       trendHtml + allocHtml + holdingsHtml +
       '<div class="summary-bar">' +
       '<div class="summary-card"><div class="summary-label">净现金</div><div class="summary-value">' + util.formatMoney(netCash, 'CNY') + '</div></div>' +
@@ -1562,6 +1690,11 @@ const dashboardPage = {
       '<div class="summary-card"><div class="summary-label">行权义务</div><div class="summary-value" style="color:var(--red)">' + liabilityDisplay + '</div></div>' +
       '</div>' +
       '<div style="padding:0 16px;margin-top:4px"><button class="btn-primary" onclick="router.navigateTo(\'snapshot\',{})">📷 记录快照</button></div>';
+  },
+
+  toggleYearly() {
+    this._showYearly = !this._showYearly;
+    router.refresh();
   },
 
   setRange(range) {
@@ -3165,22 +3298,28 @@ router.register('profile', profilePage);
     });
     snapshots.sort(function(a, b) { return (a.date || '').localeCompare(b.date || ''); });
 
-    // 压缩：保留近30天全部，超过30天每月一条
+    // 压缩：保留近30天全部、手动快照、全库最早一条快照、以及每年/每月最后一条快照
     if (snapshots.length > 30) {
       var cutoff = util.formatDate(new Date(Date.now() - 30 * 86400000));
-      var recent = [], older = [];
+      var earliest = snapshots[0];
+      var keepByDate = {};
+      if (earliest && earliest.date) keepByDate[earliest.date] = earliest;
+
+      var monthMap = {}, yearMap = {};
       snapshots.forEach(function(s) {
-        (s.date >= cutoff ? recent : older).push(s);
+        if (!s || !s.date) return;
+        if (s.date >= cutoff || !s.auto) {
+          keepByDate[s.date] = s;
+        } else {
+          var ym = s.date.substring(0, 7);
+          var yr = s.date.substring(0, 4);
+          if (ym) monthMap[ym] = s;
+          if (yr) yearMap[yr] = s;
+        }
       });
-      var monthMap = {}, manual = [];
-      older.forEach(function(s) {
-        if (!s.auto) { manual.push(s); return; }
-        var ym = (s.date || '').substring(0, 7);
-        if (ym) monthMap[ym] = s;
-      });
-      var compressed = manual.concat(Object.keys(monthMap).sort().map(function(k) { return monthMap[k]; })).concat(recent);
-      compressed.sort(function(a, b) { return (a.date || '').localeCompare(b.date || ''); });
-      snapshots = compressed;
+      Object.keys(monthMap).forEach(function(k) { keepByDate[monthMap[k].date] = monthMap[k]; });
+      Object.keys(yearMap).forEach(function(k) { keepByDate[yearMap[k].date] = yearMap[k]; });
+      snapshots = Object.keys(keepByDate).sort().map(function(d) { return keepByDate[d]; });
     }
 
     storage.setSnapshots(snapshots);
