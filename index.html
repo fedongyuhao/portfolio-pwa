@@ -782,12 +782,13 @@ const util = {
  * 持仓全景 PWA - Storage 存储层（localStorage）
  */
 const storage = (() => {
-  const CURRENT_DATA_VERSION = 2;
+  const CURRENT_DATA_VERSION = 3;
   const KEYS = {
     CASH: 'asset_cash',
     STOCKS: 'asset_stocks',
     OPTIONS: 'asset_options',
     DIVIDENDS: 'asset_dividends',
+    CASHFLOWS: 'asset_cashflows',
     SNAPSHOTS: 'asset_snapshots',
     SETTINGS: 'settings',
     DATA_VERSION: 'data_version'
@@ -805,6 +806,7 @@ const storage = (() => {
     stocks: [],
     options: [],
     dividends: [],
+    cashflows: [],
     snapshots: []
   };
 
@@ -843,6 +845,7 @@ const storage = (() => {
       safeSet(KEYS.STOCKS, MOCK_DATA.stocks);
       safeSet(KEYS.OPTIONS, MOCK_DATA.options);
       safeSet(KEYS.DIVIDENDS, MOCK_DATA.dividends);
+      safeSet(KEYS.CASHFLOWS, MOCK_DATA.cashflows);
       safeSet(KEYS.SNAPSHOTS, MOCK_DATA.snapshots);
       safeSet(KEYS.SETTINGS, DEFAULT_SETTINGS);
       safeSet(KEYS.DATA_VERSION, CURRENT_DATA_VERSION);
@@ -850,9 +853,12 @@ const storage = (() => {
       return;
     }
     if (ver < CURRENT_DATA_VERSION) {
-      // 迁移逻辑：v1 -> v2 初始化分红列表
+      // 迁移逻辑：v1 -> v2 -> v3
       if (localStorage.getItem(KEYS.DIVIDENDS) === null) {
         safeSet(KEYS.DIVIDENDS, []);
+      }
+      if (localStorage.getItem(KEYS.CASHFLOWS) === null) {
+        safeSet(KEYS.CASHFLOWS, []);
       }
       safeSet(KEYS.DATA_VERSION, CURRENT_DATA_VERSION);
     }
@@ -867,6 +873,7 @@ const storage = (() => {
         stocks: safeGet(KEYS.STOCKS, []),
         options: safeGet(KEYS.OPTIONS, []),
         dividends: safeGet(KEYS.DIVIDENDS, []),
+        cashflows: safeGet(KEYS.CASHFLOWS, []),
         snapshots: safeGet(KEYS.SNAPSHOTS, []),
         settings: safeGet(KEYS.SETTINGS, DEFAULT_SETTINGS),
         dataVersion: safeGet(KEYS.DATA_VERSION, CURRENT_DATA_VERSION)
@@ -878,6 +885,7 @@ const storage = (() => {
       if (data.stocks !== undefined) r.push(safeSet(KEYS.STOCKS, data.stocks));
       if (data.options !== undefined) r.push(safeSet(KEYS.OPTIONS, data.options));
       if (data.dividends !== undefined) r.push(safeSet(KEYS.DIVIDENDS, data.dividends));
+      if (data.cashflows !== undefined) r.push(safeSet(KEYS.CASHFLOWS, data.cashflows));
       if (data.snapshots !== undefined) r.push(safeSet(KEYS.SNAPSHOTS, data.snapshots));
       if (data.settings !== undefined) r.push(safeSet(KEYS.SETTINGS, data.settings));
       if (data.dataVersion !== undefined) r.push(safeSet(KEYS.DATA_VERSION, data.dataVersion));
@@ -893,6 +901,8 @@ const storage = (() => {
     setOptions(v) { return safeSet(KEYS.OPTIONS, v); },
     getDividends() { return safeGet(KEYS.DIVIDENDS, []); },
     setDividends(v) { return safeSet(KEYS.DIVIDENDS, v); },
+    getCashflows() { return safeGet(KEYS.CASHFLOWS, []); },
+    setCashflows(v) { return safeSet(KEYS.CASHFLOWS, v); },
     getSnapshots() { return safeGet(KEYS.SNAPSHOTS, []); },
     setSnapshots(v) { return safeSet(KEYS.SNAPSHOTS, v); },
     getOptionPrices() { return safeGet('option_prices', {}); },
@@ -914,6 +924,7 @@ const storage = (() => {
         return storage.setData({
           cash, stocks: data.stocks || [], options: data.options || [],
           dividends: data.dividends || [],
+          cashflows: data.cashflows || [],
           snapshots: data.snapshots || [], settings: data.settings || DEFAULT_SETTINGS,
           dataVersion: CURRENT_DATA_VERSION
         });
@@ -1430,6 +1441,27 @@ const calc = {
     });
 
     return { cumulative, years };
+  },
+
+  /**
+   * 计算指定年份（或全部）的外部净转入（工资攒钱 - 大额转出），返回 CNY
+   */
+  calcNetCashflowCNY(cashflows, rates, year) {
+    let net = 0, inflow = 0, outflow = 0, count = 0;
+    const prefix = year ? String(year) + '-' : '';
+    (cashflows || []).forEach(cf => {
+      if (prefix && !(cf.date || '').startsWith(prefix)) return;
+      const amtCNY = util.toCNY(Number(cf.amount) || 0, cf.currency || 'CNY', rates);
+      count++;
+      if (cf.type === 'OUT') {
+        outflow += amtCNY;
+        net -= amtCNY;
+      } else {
+        inflow += amtCNY;
+        net += amtCNY;
+      }
+    });
+    return { net, inflow, outflow, count };
   }
 };
 /**
@@ -1820,8 +1852,20 @@ const dashboardPage = {
         : '');
 
     const yearClass = (yearInfo.yearReturn || 0) >= 0 ? 'up' : 'down';
+    const currentYear = new Date().getFullYear();
+    const yearCf = calc.calcNetCashflowCNY(data.cashflows, rates, currentYear);
+    let cfSplitHtml = '';
+    if (yearCf.count > 0 && hasYearData) {
+      const investGain = yearInfo.yearReturn - yearCf.net;
+      const investCls = investGain >= 0 ? 'up' : 'down';
+      const cfSign = yearCf.net >= 0 ? '+' : '';
+      const invSign = investGain >= 0 ? '+' : '';
+      cfSplitHtml = '<div style="font-size:11px;color:var(--text-secondary);margin-top:3px">' +
+        '工资/净攒钱 <span style="color:var(--text)">' + cfSign + util.formatMoney(yearCf.net, 'CNY') + '</span>' +
+        ' · 纯投资 <span class="' + investCls + '">' + invSign + util.formatMoney(investGain, 'CNY') + '</span></div>';
+    }
     const yearReturnDisplay = hasYearData
-      ? '<span class="money-small ' + yearClass + '">' + util.formatMoney(yearInfo.yearReturn, 'CNY') + ' (' + util.formatPercent(yearInfo.yearReturnPercent) + ')</span>' + annualHtml
+      ? '<span class="money-small ' + yearClass + '">' + util.formatMoney(yearInfo.yearReturn, 'CNY') + ' (' + util.formatPercent(yearInfo.yearReturnPercent) + ')</span>' + annualHtml + cfSplitHtml
       : '<span style="font-size:12px;color:var(--text-secondary)">数据不足</span>';
 
     const optUnrealClass = (result.optionUnrealizedPnl || 0) >= 0 ? 'up' : 'down';
@@ -1852,9 +1896,13 @@ const dashboardPage = {
         const annText = y.isFullYear
           ? '全年收益'
           : (y.annualReturn !== null ? '折算年化 ' + util.formatPercent(y.annualReturn) : '满14天展示年化');
+        const yCf = calc.calcNetCashflowCNY(data.cashflows, rates, y.year);
+        const yCfText = yCf.count > 0
+          ? '<span style="font-size:11px;color:var(--text-secondary)">攒钱 ' + (yCf.net >= 0 ? '+' : '') + util.formatMoney(yCf.net, 'CNY') + ' · 投资 ' + ((y.ret - yCf.net) >= 0 ? '+' : '') + util.formatMoney(y.ret - yCf.net, 'CNY') + '</span>'
+          : '';
         return '<div class="holding-item" style="padding:8px 0">' +
           '<div class="flex-col"><span style="font-size:13px;font-weight:600">' + y.year + '年' + (y.isCurrent ? ' <span class="badge badge-open" style="font-size:10px;padding:1px 5px">今年</span>' : '') + '</span>' +
-          '<span style="font-size:11px;color:var(--text-secondary)">' + subText + '</span></div>' +
+          '<span style="font-size:11px;color:var(--text-secondary)">' + subText + '</span>' + yCfText + '</div>' +
           '<div class="flex-col" style="align-items:flex-end">' +
           '<span style="font-size:13px;font-weight:600" class="' + cls + '">' + util.formatMoney(y.ret, 'CNY') + ' (' + util.formatPercent(y.retPct) + ')</span>' +
           '<span style="font-size:11px;color:var(--text-secondary)">' + annText + '</span>' +
@@ -2147,10 +2195,16 @@ router.register('dashboard', dashboardPage);
 const cashPage = {
   render() {
     const cash = storage.getCash();
+    const cashflows = storage.getCashflows();
     const settings = storage.getSettings();
     const rates = settings.exchangeRates || { USD_CNY: 7.24, HKD_CNY: 0.93 };
     let total = 0;
     cash.forEach(c => { if (!c.excluded) total += util.toCNY(c.amount, c.currency, rates); });
+
+    const currentYear = new Date().getFullYear();
+    const yearCf = calc.calcNetCashflowCNY(cashflows, rates, currentYear);
+    const cfCls = yearCf.net >= 0 ? 'up' : 'down';
+    const cfSign = yearCf.net > 0 ? '+' : '';
 
     const items = cash.map(c => {
       const excludeTag = c.excluded ? '<span class="badge badge-expired" style="margin-left:6px">不计入</span>' : '';
@@ -2178,6 +2232,15 @@ const cashPage = {
       <div class="card">
         <div class="card-title">现金总额 (CNY)</div>
         <div class="money-large">${util.formatMoney(total, 'CNY')}</div>
+        <div class="flex-between" style="margin-top:10px;padding-top:10px;border-top:0.5px solid var(--border)">
+          <div class="flex-col gap-2">
+            <span style="font-size:11px;color:var(--text-secondary)">${currentYear}年工资/净攒钱</span>
+            ${yearCf.count > 0
+              ? `<span class="money-small ${cfCls}">${cfSign}${util.formatMoney(yearCf.net, 'CNY')}</span>`
+              : `<span style="font-size:12px;color:var(--text-tertiary)">尚未记录</span>`}
+          </div>
+          <button class="btn-secondary" style="font-size:12px;padding:6px 12px" onclick="router.navigateTo('cashflow',{})">💸 记工资/出入金</button>
+        </div>
       </div>
       ${listHtml}
       <div class="fab-bottom">
@@ -2288,8 +2351,166 @@ const cashEditPage = {
   }
 };
 
+const cashflowPage = {
+  _params: {},
+
+  render() {
+    const cashList = storage.getCash().filter(c => !c.excluded);
+    const cashflows = [...storage.getCashflows()].sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+    const settings = storage.getSettings();
+    const rates = settings.exchangeRates || { USD_CNY: 7.24, HKD_CNY: 0.93 };
+    const currentYear = new Date().getFullYear();
+    const yearCf = calc.calcNetCashflowCNY(cashflows, rates, currentYear);
+
+    let cashOpts = '<option value="">仅记账，不自动改银行余额</option>';
+    cashList.forEach(c => {
+      cashOpts += '<option value="' + c.id + '">' + util.esc(c.name) + ' (' + c.currency + ' ' + util.maskMoney(util.formatNumber(c.amount)) + ')</option>';
+    });
+
+    const listRows = cashflows.map(cf => {
+      const isOut = cf.type === 'OUT';
+      const curSym = util.currencySymbol(cf.currency || 'CNY');
+      const cls = isOut ? 'down' : 'up';
+      const tag = isOut ? '<span class="badge badge-expired">转出</span>' : '<span class="badge badge-open">转入</span>';
+      return `<div class="list-item" style="cursor:default">
+        <div class="flex-col gap-2">
+          <div class="flex-row gap-8">
+            <span class="${cls}" style="font-size:15px;font-weight:600">${isOut ? '-' : '+'}${util.maskMoney(curSym + util.formatNumber(cf.amount))}</span>
+            ${tag}
+          </div>
+          <span style="font-size:11px;color:var(--text-secondary)">${util.esc(cf.date || '--')}${cf.note ? ' · ' + util.esc(cf.note) : ''}</span>
+        </div>
+        <button class="btn-inline" style="color:var(--red);background:rgba(245,71,91,0.1);border-color:rgba(245,71,91,0.2)" onclick="cashflowPage.del('${cf.id}')">删除</button>
+      </div>`;
+    }).join('');
+
+    return `
+      <div class="sub-nav">
+        <button class="back-btn" onclick="router.navigateBack()">‹</button>
+        <span class="nav-title">工资 / 出入金记录</span>
+      </div>
+      <div class="card">
+        <div class="flex-between">
+          <div class="flex-col gap-2">
+            <span style="font-size:12px;color:var(--text-secondary)">${currentYear}年净攒钱 (CNY)</span>
+            <span class="money-small ${yearCf.net >= 0 ? 'up' : 'down'}">${yearCf.net > 0 ? '+' : ''}${util.formatMoney(yearCf.net, 'CNY')}</span>
+          </div>
+          <div class="flex-col gap-2" style="align-items:flex-end;font-size:12px;color:var(--text-secondary)">
+            <span>转入 ${util.formatMoney(yearCf.inflow, 'CNY')}</span>
+            <span>转出 ${util.formatMoney(yearCf.outflow, 'CNY')}</span>
+          </div>
+        </div>
+      </div>
+      <div style="padding:8px 14px 0">
+        <div class="form-row">
+          <div class="form-group">
+            <label class="form-label">类型</label>
+            <select class="form-select" id="cf-type">
+              <option value="IN">转入（发工资/存钱）</option>
+              <option value="OUT">转出（大额消费/取现）</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="form-label">币种</label>
+            <select class="form-select" id="cf-currency">
+              <option value="CNY">CNY</option>
+              <option value="USD">USD</option>
+              <option value="HKD">HKD</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label class="form-label">金额 *</label>
+            <input class="form-input" id="cf-amount" type="number" step="0.01" placeholder="如 13000">
+          </div>
+          <div class="form-group">
+            <label class="form-label">日期 *</label>
+            <input class="form-input" id="cf-date" type="date" value="${util.formatDate(new Date())}">
+          </div>
+        </div>
+        <div class="form-group">
+          <label class="form-label">同步更新现金账户（可选，发工资时一步完成）</label>
+          <select class="form-select" id="cf-cash-id">${cashOpts}</select>
+        </div>
+        <div class="form-group">
+          <label class="form-label">备注</label>
+          <input class="form-input" id="cf-note" placeholder="如：12月工资 / 年终奖 / 补录今年历史工资">
+        </div>
+        <button class="btn-primary" onclick="cashflowPage.save()">记录一笔</button>
+      </div>
+      <div style="margin-top:16px">
+        <div style="padding:0 18px 6px;font-size:13px;font-weight:600;color:var(--text-secondary)">历史记录 (${cashflows.length})</div>
+        ${cashflows.length > 0
+          ? `<div class="cell-group">${listRows}</div>`
+          : '<div class="empty-state" style="padding:30px 0"><span>暂无出入金记录</span><span style="font-size:12px">平时发工资时记一笔，首页即可自动拆分「攒钱」与「纯投资」</span></div>'}
+      </div>`;
+  },
+
+  save() {
+    const type = document.getElementById('cf-type').value;
+    const currency = document.getElementById('cf-currency').value;
+    const amount = parseFloat(document.getElementById('cf-amount').value);
+    const date = document.getElementById('cf-date').value;
+    const cashId = document.getElementById('cf-cash-id').value;
+    const note = document.getElementById('cf-note').value.trim();
+
+    if (isNaN(amount) || amount <= 0) return ui.toast('请输入有效金额');
+    if (!date) return ui.toast('请选择日期');
+
+    const cashflows = storage.getCashflows();
+    cashflows.push({
+      id: util.generateId(),
+      type,
+      currency,
+      amount,
+      date,
+      cashId: cashId || null,
+      note,
+      createdAt: new Date().toISOString()
+    });
+    storage.setCashflows(cashflows);
+
+    if (cashId) {
+      const cashList = storage.getCash();
+      const target = cashList.find(c => c.id === cashId);
+      if (target) {
+        const rates = (storage.getSettings().exchangeRates) || { USD_CNY: 7.24, HKD_CNY: 0.93 };
+        const targetCur = util.resolveCurrency(target.currency);
+        let delta = amount;
+        if (targetCur !== currency) {
+          const amtCNY = util.toCNY(amount, currency, rates);
+          if (targetCur === 'CNY') delta = amtCNY;
+          else if (targetCur === 'USD') delta = amtCNY / (rates.USD_CNY || 7.24);
+          else if (targetCur === 'HKD') delta = amtCNY / (rates.HKD_CNY || 0.93);
+        }
+        if (type === 'OUT') delta = -delta;
+        target.amount = +(Number(target.amount || 0) + delta).toFixed(2);
+        target.updatedAt = new Date().toISOString();
+        storage.setCash(cashList);
+      }
+    }
+
+    if (window._syncTodayAutoSnapshot) window._syncTodayAutoSnapshot();
+    ui.toast(cashId ? '已记录并同步现金余额' : '已记录');
+    const container = document.getElementById('page-container');
+    container.innerHTML = this.render();
+  },
+
+  async del(id) {
+    const ok = await ui.confirm('删除记录', '删除后不再计入出入金统计（若之前同步改过现金余额，请自行核对现金账户）。确定删除？');
+    if (!ok) return;
+    const cashflows = storage.getCashflows().filter(cf => cf.id !== id);
+    storage.setCashflows(cashflows);
+    ui.toast('已删除');
+    const container = document.getElementById('page-container');
+    container.innerHTML = this.render();
+  }
+};
+
 router.register('cash', cashPage);
 router.register('cashEdit', cashEditPage);
+router.register('cashflow', cashflowPage);
 /**
  * 持仓全景 PWA - 股票持仓页 + 编辑页
  */
@@ -3282,7 +3503,7 @@ const profilePage = {
       '<span class="cell-arrow">&#8250;</span></div></div>' +
       '<div class="cell-item" onclick="profilePage.about()"><div class="cell-left">' +
       '<span class="cell-icon">&#8505;&#65039;</span><span class="cell-title">关于</span></div>' +
-      '<div class="cell-right"><span class="cell-desc">v1.2.0</span>' +
+      '<div class="cell-right"><span class="cell-desc">v1.3.0</span>' +
       '<span class="cell-arrow">&#8250;</span></div></div></div>';
   },
 
@@ -3334,11 +3555,12 @@ const profilePage = {
 
     const exportObj = {
       exportTime: nowIso,
-      version: '1.2.0',
+      version: '1.3.0',
       cash: data.cash,
       stocks: data.stocks,
       options: data.options,
       dividends: data.dividends || [],
+      cashflows: data.cashflows || [],
       snapshots: data.snapshots,
       settings
     };
@@ -3396,6 +3618,7 @@ const profilePage = {
         stocks: '股票持仓。symbol=代码, market=市场(US美股/HK港股/CN A股), shares=持股数, avgCost=每股均价(负数表示期权收益覆盖了买入成本), currentPrice=当前价格',
         options: '期权交易记录。direction=方向(SELL卖出/BUY买入), type=类型(PUT看跌/CALL看涨), strike=行权价, premium=开仓权利金(每股), expiry=到期日, contracts=合约数, multiplier=乘数(通常100), status=状态(OPEN进行中/EXPIRED已到期/ASSIGNED已行权/CLOSED已平仓), closePremium=平仓权利金(每股)',
         dividends: '股票分红记录。stockId=股票ID, symbol=代码, amount=税后分红总额(股票币种), date=分红日期',
+        cashflows: '外部出入金记录（工资攒钱/大额转出）。type=IN转入/OUT转出, amount=金额, currency=币种, date=日期',
         snapshots: '资产快照历史。date=日期, total=当日总资产(CNY), cashTotal/stockTotal/optionTotal=各类资产(CNY)',
         summary: '当前汇总数据'
       },
@@ -3413,6 +3636,7 @@ const profilePage = {
       stocks: data.stocks,
       options: data.options,
       dividends: data.dividends || [],
+      cashflows: data.cashflows || [],
       snapshots: data.snapshots
     };
 
@@ -3467,7 +3691,7 @@ const profilePage = {
   },
 
   about() {
-    ui.alert('关于持仓全景', '版本: v1.2.0\n\n多币种资产仪表盘，支持现金、美港股、分红、期权风控与历年年化追踪。\n\nPWA 版本，添加到主屏幕即可离线使用。');
+    ui.alert('关于持仓全景', '版本: v1.3.0\n\n多币种资产仪表盘，支持现金、工资攒钱追踪、美港股、分红、期权风控与历年年化分析。\n\nPWA 版本，添加到主屏幕即可离线使用。');
   }
 };
 
