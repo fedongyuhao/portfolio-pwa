@@ -2411,18 +2411,25 @@ const optionsPage = {
         const cur = util.resolveCurrency(o.currency, o.market);
         const curSym = util.currencySymbol(cur);
 
-        // 单笔盈亏展示：进行中显示浮动盈亏，已结束显示已实现盈亏（原币种 + CNY）
+        // 单笔盈亏展示：进行中显示正股现价 + 浮动盈亏，已结束显示已实现盈亏（原币种 + CNY）
         let pnlHtml = '';
         if (o.status === 'OPEN') {
           const curPrice = priceMap[o.symbol];
           const singlePnl = calc.calcSingleOptionUnrealizedPnl(o, curPrice);
+          if (curPrice && curPrice > 0) {
+            pnlHtml += '<div class="flex-col gap-2"><span style="color:var(--text-secondary)">正股现价</span>' +
+              '<span>' + curSym + util.formatNumber(curPrice) + '</span></div>';
+          }
           if (singlePnl !== null) {
             const cls = singlePnl >= 0 ? 'up' : 'down';
             const sign = singlePnl >= 0 ? '+' : '';
             const cnyVal = util.toCNY(singlePnl, o.currency, rates, o.market);
             const cnyHint = cur !== 'CNY' ? ' (' + util.formatMoney(cnyVal, 'CNY') + ')' : '';
-            pnlHtml = '<div class="flex-col gap-2"><span style="color:var(--text-secondary)">浮动盈亏</span>' +
+            pnlHtml += '<div class="flex-col gap-2"><span style="color:var(--text-secondary)">浮动盈亏</span>' +
               '<span class="' + cls + '">' + sign + curSym + util.formatNumber(singlePnl) + cnyHint + '</span></div>';
+          } else {
+            pnlHtml += '<div class="flex-col gap-2"><span style="color:var(--text-secondary)">浮动盈亏</span>' +
+              '<span style="color:var(--text-tertiary)">待刷新行情</span></div>';
           }
         } else {
           const realized = calc.calcSingleOptionRealizedPnl(o);
@@ -2942,8 +2949,9 @@ const profilePage = {
           const hasStocks = Array.isArray(data.stocks) && data.stocks.length > 0;
           if (!hasCash && !hasStocks) return ui.toast('文件格式不正确');
           storage.importData(data);
-          ui.toast('导入成功');
+          ui.toast('导入成功，正在刷新行情...');
           router.refresh();
+          if (window._appAutoRefresh) window._appAutoRefresh();
         } catch (err) {
           ui.toast('文件解析失败');
         }
@@ -3060,6 +3068,7 @@ router.register('profile', profilePage);
   router.switchTab('dashboard');
 
   // 自动刷新行情和汇率
+  window._appAutoRefresh = autoRefresh;
   autoRefresh();
 
   function autoRefresh() {
