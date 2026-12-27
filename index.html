@@ -1811,10 +1811,7 @@ const cloudSync = (() => {
       autoPush: false,
       lastSyncAt: null
     });
-    // 清理地址栏中的密钥，避免截图泄露
-    try {
-      history.replaceState(null, '', window.location.pathname + window.location.search);
-    } catch (e) {}
+    // 保留 #view= hash，这样 iOS Safari 点「添加到主屏幕」后，桌面 PWA 首次打开也能自动同步数据
     return true;
   }
 

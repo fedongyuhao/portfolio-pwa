@@ -1,8 +1,7 @@
 {
   "name": "持仓全景",
   "short_name": "持仓全景",
-  "description": "多币种个人资产与期权持仓管理工具",
-  "start_url": "./index.html",
+  "description": "多币种个人资产与期权持仓管理 PWA",
   "scope": "./",
   "display": "standalone",
   "orientation": "portrait",
