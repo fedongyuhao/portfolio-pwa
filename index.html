@@ -968,11 +968,13 @@ const calc = {
       cashTotal += util.toCNY(c.amount, c.currency, rates);
     });
 
-    // 股票市值（currentPrice 为 null 时用 avgCost，但 avgCost 为负时用 0）
+    // 股票市值与总买入成本（currentPrice 为 null 时用 avgCost，但 avgCost 为负时用 0）
     let stockTotal = 0;
+    let stockCostTotal = 0;
     (stocks || []).forEach(s => {
       const price = (s.currentPrice != null) ? s.currentPrice : Math.max(s.avgCost || 0, 0);
       stockTotal += util.toCNY(s.shares * price, s.currency, rates, s.market);
+      stockCostTotal += util.toCNY(s.shares * (s.avgCost || 0), s.currency, rates, s.market);
     });
 
     // 期权持仓估值与行权义务
@@ -1012,7 +1014,7 @@ const calc = {
 
     const optionUnrealizedPnl = this.calcOptionUnrealizedPnl(options, stocks, rates, prices);
     const total = cashTotal + stockTotal + optionTotal;
-    return { total, cashTotal, stockTotal, optionTotal, optionUnrealizedPnl, openSellLiability };
+    return { total, cashTotal, stockTotal, stockCostTotal, optionTotal, optionUnrealizedPnl, openSellLiability };
   },
 
   /**
@@ -1462,6 +1464,103 @@ const calc = {
       }
     });
     return { net, inflow, outflow, count };
+  },
+
+  /**
+   * 全部累计分红（CNY）
+   */
+  calcTotalDividendsCNY(dividends, rates) {
+    return (dividends || []).reduce((sum, d) => sum + util.toCNY(Number(d.amount) || 0, d.currency || 'CNY', rates), 0);
+  },
+
+  /**
+   * 自动估算某年「攒钱（工资净储蓄）」与「纯投资收益」（零记账成本）
+   * 优先级：
+   * 1. 若用户手动记录了该年出入金，优先采用手动精确值
+   * 2. 若期初快照包含 stockCostTotal（本金口径），则：
+   *    估算攒钱 = Δ(现金 + 股票总成本) − Δ期权已实现 − Δ分红
+   *    （买股现金减少与股票成本增加自动抵消，股价涨跌不影响本金，发工资/消费直接反映在总本金变化中）
+   * 3. 兼容旧快照（无 stockCostTotal，仅当年）：
+   *    估算投资 = 持仓当前总盈亏 + Δ期权已实现 + 期权未实现，估算攒钱 = 当年总资产增长 − 估算投资
+   */
+  calcYearSavingsSplit(data, result, rates, year) {
+    const targetYear = year || new Date().getFullYear();
+    const currentYear = new Date().getFullYear();
+
+    // 1. 手动出入金优先
+    const manualCf = this.calcNetCashflowCNY(data.cashflows, rates, targetYear);
+    const sorted = [...(data.snapshots || [])]
+      .filter(s => s && s.date && typeof s.total === 'number' && !isNaN(s.total))
+      .sort((a, b) => a.date.localeCompare(b.date));
+
+    const yearStart = `${targetYear}-01-01`;
+    const yearEnd = `${targetYear}-12-31`;
+    let prevSnap = null;
+    const yearSnaps = [];
+    sorted.forEach(s => {
+      if (s.date < yearStart) prevSnap = s;
+      else if (s.date <= yearEnd) yearSnaps.push(s);
+    });
+    const baseline = prevSnap || yearSnaps[0];
+    const endSnap = (targetYear === currentYear)
+      ? {
+          total: result.total,
+          cashTotal: result.cashTotal,
+          stockCostTotal: result.stockCostTotal,
+          optionPnl: this.calcOptionPnlCNY(data.options, rates),
+          dividendsTotalCNY: this.calcTotalDividendsCNY(data.dividends, rates)
+        }
+      : yearSnaps[yearSnaps.length - 1];
+
+    if (!baseline || !endSnap) return null;
+    const netWorthGrowth = endSnap.total - baseline.total;
+
+    if (manualCf.count > 0) {
+      return {
+        mode: 'manual',
+        savings: manualCf.net,
+        invest: netWorthGrowth - manualCf.net,
+        label: '工资/净攒钱'
+      };
+    }
+
+    // 2. 本金变化法（自动精准估算，2027年起及后续新快照自动生效）
+    if (typeof baseline.stockCostTotal === 'number' && typeof endSnap.stockCostTotal === 'number') {
+      const startCapital = (baseline.cashTotal || 0) + baseline.stockCostTotal;
+      const endCapital = (endSnap.cashTotal || 0) + endSnap.stockCostTotal;
+      const optPnlDelta = (endSnap.optionPnl || 0) - (baseline.optionPnl || 0);
+      const divDelta = (endSnap.dividendsTotalCNY || 0) - (baseline.dividendsTotalCNY || 0);
+      const savings = (endCapital - startCapital) - optPnlDelta - divDelta;
+      return {
+        mode: 'capital',
+        savings,
+        invest: netWorthGrowth - savings,
+        label: '估算攒钱'
+      };
+    }
+
+    // 3. 兼容旧快照（无期初 stockCostTotal 时，仅对当年做自动粗估）
+    if (targetYear === currentYear) {
+      let stockPnlCNY = 0;
+      (data.stocks || []).forEach(s => {
+        if (!s.currentPrice) return;
+        const adj = this.calcAdjustedCost(s, data.options, data.dividends);
+        const info = this.calcStockPnl(s, adj);
+        stockPnlCNY += util.toCNY(info.pnl, s.currency, rates, s.market);
+      });
+      const curOptPnl = this.calcOptionPnlCNY(data.options, rates);
+      const optPnlDelta = curOptPnl - (baseline.optionPnl || 0);
+      const estInvest = stockPnlCNY + optPnlDelta + (result.optionUnrealizedPnl || 0);
+      const savings = netWorthGrowth - estInvest;
+      return {
+        mode: 'estimate',
+        savings,
+        invest: estInvest,
+        label: '估算攒钱'
+      };
+    }
+
+    return null;
   }
 };
 /**
@@ -1853,16 +1952,15 @@ const dashboardPage = {
 
     const yearClass = (yearInfo.yearReturn || 0) >= 0 ? 'up' : 'down';
     const currentYear = new Date().getFullYear();
-    const yearCf = calc.calcNetCashflowCNY(data.cashflows, rates, currentYear);
+    const yearSplit = hasYearData ? calc.calcYearSavingsSplit(data, result, rates, currentYear) : null;
     let cfSplitHtml = '';
-    if (yearCf.count > 0 && hasYearData) {
-      const investGain = yearInfo.yearReturn - yearCf.net;
-      const investCls = investGain >= 0 ? 'up' : 'down';
-      const cfSign = yearCf.net >= 0 ? '+' : '';
-      const invSign = investGain >= 0 ? '+' : '';
+    if (yearSplit) {
+      const investCls = yearSplit.invest >= 0 ? 'up' : 'down';
+      const cfSign = yearSplit.savings >= 0 ? '+' : '';
+      const invSign = yearSplit.invest >= 0 ? '+' : '';
       cfSplitHtml = '<div style="font-size:11px;color:var(--text-secondary);margin-top:3px">' +
-        '工资/净攒钱 <span style="color:var(--text)">' + cfSign + util.formatMoney(yearCf.net, 'CNY') + '</span>' +
-        ' · 纯投资 <span class="' + investCls + '">' + invSign + util.formatMoney(investGain, 'CNY') + '</span></div>';
+        yearSplit.label + ' <span style="color:var(--text)">' + cfSign + util.formatMoney(yearSplit.savings, 'CNY') + '</span>' +
+        ' · 投资 <span class="' + investCls + '">' + invSign + util.formatMoney(yearSplit.invest, 'CNY') + '</span></div>';
     }
     const yearReturnDisplay = hasYearData
       ? '<span class="money-small ' + yearClass + '">' + util.formatMoney(yearInfo.yearReturn, 'CNY') + ' (' + util.formatPercent(yearInfo.yearReturnPercent) + ')</span>' + annualHtml + cfSplitHtml
@@ -1896,9 +1994,9 @@ const dashboardPage = {
         const annText = y.isFullYear
           ? '全年收益'
           : (y.annualReturn !== null ? '折算年化 ' + util.formatPercent(y.annualReturn) : '满14天展示年化');
-        const yCf = calc.calcNetCashflowCNY(data.cashflows, rates, y.year);
-        const yCfText = yCf.count > 0
-          ? '<span style="font-size:11px;color:var(--text-secondary)">攒钱 ' + (yCf.net >= 0 ? '+' : '') + util.formatMoney(yCf.net, 'CNY') + ' · 投资 ' + ((y.ret - yCf.net) >= 0 ? '+' : '') + util.formatMoney(y.ret - yCf.net, 'CNY') + '</span>'
+        const ySplit = calc.calcYearSavingsSplit(data, result, rates, y.year);
+        const yCfText = ySplit
+          ? '<span style="font-size:11px;color:var(--text-secondary)">' + ySplit.label + ' ' + (ySplit.savings >= 0 ? '+' : '') + util.formatMoney(ySplit.savings, 'CNY') + ' · 投资 ' + (ySplit.invest >= 0 ? '+' : '') + util.formatMoney(ySplit.invest, 'CNY') + '</span>'
           : '';
         return '<div class="holding-item" style="padding:8px 0">' +
           '<div class="flex-col"><span style="font-size:13px;font-weight:600">' + y.year + '年' + (y.isCurrent ? ' <span class="badge badge-open" style="font-size:10px;padding:1px 5px">今年</span>' : '') + '</span>' +
@@ -2194,17 +2292,20 @@ router.register('dashboard', dashboardPage);
  */
 const cashPage = {
   render() {
-    const cash = storage.getCash();
-    const cashflows = storage.getCashflows();
-    const settings = storage.getSettings();
+    const data = storage.getData();
+    const cash = data.cash;
+    const settings = data.settings || {};
     const rates = settings.exchangeRates || { USD_CNY: 7.24, HKD_CNY: 0.93 };
     let total = 0;
     cash.forEach(c => { if (!c.excluded) total += util.toCNY(c.amount, c.currency, rates); });
 
     const currentYear = new Date().getFullYear();
-    const yearCf = calc.calcNetCashflowCNY(cashflows, rates, currentYear);
-    const cfCls = yearCf.net >= 0 ? 'up' : 'down';
-    const cfSign = yearCf.net > 0 ? '+' : '';
+    const result = calc.calcTotalAsset(data.cash, data.stocks, data.options, rates, storage.getOptionPrices());
+    const yearSplit = calc.calcYearSavingsSplit(data, result, rates, currentYear);
+    const cfVal = yearSplit ? yearSplit.savings : null;
+    const cfLabel = yearSplit ? (currentYear + '年' + yearSplit.label) : (currentYear + '年工资/净攒钱');
+    const cfCls = (cfVal || 0) >= 0 ? 'up' : 'down';
+    const cfSign = (cfVal || 0) > 0 ? '+' : '';
 
     const items = cash.map(c => {
       const excludeTag = c.excluded ? '<span class="badge badge-expired" style="margin-left:6px">不计入</span>' : '';
@@ -2234,10 +2335,10 @@ const cashPage = {
         <div class="money-large">${util.formatMoney(total, 'CNY')}</div>
         <div class="flex-between" style="margin-top:10px;padding-top:10px;border-top:0.5px solid var(--border)">
           <div class="flex-col gap-2">
-            <span style="font-size:11px;color:var(--text-secondary)">${currentYear}年工资/净攒钱</span>
-            ${yearCf.count > 0
-              ? `<span class="money-small ${cfCls}">${cfSign}${util.formatMoney(yearCf.net, 'CNY')}</span>`
-              : `<span style="font-size:12px;color:var(--text-tertiary)">尚未记录</span>`}
+            <span style="font-size:11px;color:var(--text-secondary)">${cfLabel}</span>
+            ${cfVal !== null
+              ? `<span class="money-small ${cfCls}">${cfSign}${util.formatMoney(cfVal, 'CNY')}</span>`
+              : `<span style="font-size:12px;color:var(--text-tertiary)">数据不足</span>`}
           </div>
           <button class="btn-secondary" style="font-size:12px;padding:6px 12px" onclick="router.navigateTo('cashflow',{})">💸 记工资/出入金</button>
         </div>
@@ -3413,8 +3514,10 @@ const snapshotPage = {
       total: result.total,
       cashTotal: result.cashTotal,
       stockTotal: result.stockTotal,
+      stockCostTotal: result.stockCostTotal,
       optionTotal: result.optionTotal,
       optionPnl: optionPnl,
+      dividendsTotalCNY: calc.calcTotalDividendsCNY(data.dividends, rates),
       rates: { USD_CNY: rates.USD_CNY, HKD_CNY: rates.HKD_CNY },
       createdAt: new Date().toISOString()
     });
@@ -3806,8 +3909,10 @@ router.register('profile', profilePage);
       total: result.total,
       cashTotal: result.cashTotal,
       stockTotal: result.stockTotal,
+      stockCostTotal: result.stockCostTotal,
       optionTotal: result.optionTotal,
       optionPnl: optionPnl,
+      dividendsTotalCNY: calc.calcTotalDividendsCNY(data.dividends, rates),
       rates: { USD_CNY: rates.USD_CNY, HKD_CNY: rates.HKD_CNY },
       auto: true,
       createdAt: existingIdx >= 0 ? snapshots[existingIdx].createdAt : new Date().toISOString(),
