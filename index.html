@@ -1690,19 +1690,30 @@ const cloudSync = (() => {
       const url = isCreate
         ? 'https://api.github.com/gists'
         : 'https://api.github.com/gists/' + encodeURIComponent(cfg.gistId);
+      const cleanToken = cfg.token.replace(/^(Bearer|token)\s+/i, '').replace(/\s+/g, '');
       const resp = await fetch(url, {
         method: isCreate ? 'POST' : 'PATCH',
         headers: {
-          'Authorization': 'Bearer ' + cfg.token.trim(),
+          'Authorization': 'Bearer ' + cleanToken,
           'Accept': 'application/vnd.github+json',
           'Content-Type': 'application/json'
         },
         body: JSON.stringify(body)
       });
       if (!resp.ok) {
-        const errText = await resp.text();
-        console.error('[CloudSync] Push failed:', resp.status, errText);
-        if (!silent) ui.toast('同步失败 (' + resp.status + ')，请检查 Token 权限');
+        let errMsg = '';
+        try {
+          const errJson = await resp.json();
+          errMsg = errJson.message || '';
+        } catch (e) {}
+        console.error('[CloudSync] Push failed:', resp.status, errMsg);
+        if (!silent) {
+          if (resp.status === 401) {
+            ui.alert('同步失败 (401)', 'GitHub 提示：' + (errMsg || 'Bad credentials') + '\n\n请检查粘贴的 Token 是否为完整的 ghp_ 开头字符串（注意不要复制成备注名，也不要漏字或过期）。');
+          } else {
+            ui.toast('同步失败 (' + resp.status + ') ' + errMsg);
+          }
+        }
         return false;
       }
       const resJson = await resp.json();
@@ -3996,11 +4007,15 @@ const syncSettingsPage = {
   },
 
   async saveAndPush() {
-    const token = document.getElementById('sync-token').value.trim();
+    const rawToken = document.getElementById('sync-token').value || '';
+    const token = rawToken.replace(/^(Bearer|token)\s+/i, '').replace(/\s+/g, '');
     const gistId = document.getElementById('sync-gist-id').value.trim();
     const encKey = document.getElementById('sync-enc-key').value.trim();
     const autoPush = document.getElementById('sync-autopush').classList.contains('on');
     if (!token) return ui.toast('请先填写 GitHub Token');
+    if (!/^(ghp_|github_pat_|gho_)/.test(token)) {
+      return ui.alert('Token 格式似乎不对', 'GitHub Token 通常以 ghp_ 或 github_pat_ 开头，长度 40 位以上。\n\n请确认你复制的是生成出来的那串字符，而不是备注名称。');
+    }
 
     const cfg = cloudSync.getConfig();
     cloudSync.setConfig({ ...cfg, mode: 'owner', token, gistId, encKey, autoPush });
