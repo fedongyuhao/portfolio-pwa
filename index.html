@@ -513,6 +513,63 @@ html::-webkit-scrollbar, body::-webkit-scrollbar { display: none; }
   cursor: pointer;
 }
 .btn-inline:active { opacity: .65; }
+.privacy-btn {
+  background: rgba(255,255,255,0.06);
+  border: 0.5px solid rgba(255,255,255,0.1);
+  color: var(--text-secondary);
+  border-radius: 8px;
+  padding: 5px 10px;
+  font-size: 13px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.privacy-btn.active {
+  background: rgba(59,130,246,0.16);
+  color: var(--accent);
+  border-color: rgba(59,130,246,0.3);
+}
+.currency-bar {
+  display: flex;
+  height: 10px;
+  border-radius: 5px;
+  overflow: hidden;
+  background: rgba(255,255,255,0.05);
+  gap: 2px;
+}
+.currency-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.legend-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-right: 4px;
+  vertical-align: middle;
+}
+.badge-warn { background: rgba(245,166,35,0.16); color: var(--orange); }
+.badge-danger { background: rgba(245,71,91,0.16); color: var(--red); }
+.badge-safe { background: rgba(0,217,100,0.14); color: var(--green); }
+.backup-banner {
+  margin: 8px 16px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: rgba(245,166,35,0.1);
+  border: 0.5px solid rgba(245,166,35,0.28);
+  color: var(--orange);
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
 
 /* === 个股占比 === */
 .holding-item {
@@ -645,7 +702,20 @@ const util = {
     return `${y}-${m}-${day}`;
   },
 
+  isPrivacyMode() {
+    try { return localStorage.getItem('privacy_mode') === '1'; } catch (e) { return false; }
+  },
+
+  setPrivacyMode(on) {
+    try { localStorage.setItem('privacy_mode', on ? '1' : '0'); } catch (e) {}
+  },
+
+  maskMoney(str) {
+    return this.isPrivacyMode() ? '****' : str;
+  },
+
   formatMoney(amount, currency) {
+    if (this.isPrivacyMode()) return '****';
     if (amount === null || amount === undefined || isNaN(amount)) return '--';
     const abs = Math.abs(amount);
     let str;
@@ -946,12 +1016,17 @@ const calc = {
 
   /**
    * 综合调整后持股成本（扣除已结束 Sell 期权净权利金 + 累计分红）
+   * - 跳过显式标记 excludeFromCost=true 的期权
+   * - 对于已行权交割走股票的 SELL CALL（status=ASSIGNED），默认不再重复摊薄剩余零股成本
    */
   calcAdjustedCost(stock, options, dividends) {
     if (!stock || !stock.shares || stock.shares <= 0) return stock ? stock.avgCost : 0;
-    const relevant = (options || []).filter(o =>
-      o.symbol === stock.symbol && o.direction === 'SELL' && o.status !== 'OPEN'
-    );
+    const relevant = (options || []).filter(o => {
+      if (o.symbol !== stock.symbol || o.direction !== 'SELL' || o.status === 'OPEN') return false;
+      if (o.excludeFromCost === true) return false;
+      if (o.excludeFromCost === undefined && o.status === 'ASSIGNED' && o.type === 'CALL') return false;
+      return true;
+    });
     let netPremium = 0;
     relevant.forEach(o => {
       const size = (o.contracts || 1) * (o.multiplier || 100);
@@ -1050,12 +1125,12 @@ const calc = {
   },
 
   /**
-   * 资产配置占比
+   * 资产配置占比（与持仓占比明细统一以总资产为分母）
    * 三行：净现金(现金-行权义务)、股票、行权义务，各展示占总资产的百分比
    */
-  calcAllocation(cashTotal, stockTotal, optionTotal, openSellLiability) {
+  calcAllocation(cashTotal, stockTotal, optionTotal, openSellLiability, totalAsset) {
     const liabilityAbs = openSellLiability || 0;
-    const base = cashTotal + stockTotal;
+    const base = (totalAsset && totalAsset > 0) ? totalAsset : (cashTotal + stockTotal);
     if (base <= 0) return [];
 
     const netCashValue = Math.max(cashTotal - liabilityAbs, 0);
@@ -1096,6 +1171,102 @@ const calc = {
       });
     }
     return result;
+  },
+
+  /**
+   * 多币种敞口分布（CNY / USD / HKD，按折算 CNY 占比）
+   */
+  calcCurrencyExposure(cash, stocks, options, rates, optionPrices) {
+    const buckets = { CNY: 0, USD: 0, HKD: 0 };
+    const add = (cur, cnyVal) => {
+      const k = ['CNY', 'USD', 'HKD'].includes(cur) ? cur : 'CNY';
+      buckets[k] += cnyVal;
+    };
+
+    (cash || []).forEach(c => {
+      if (c.excluded) return;
+      const cur = util.resolveCurrency(c.currency);
+      add(cur, util.toCNY(c.amount, cur, rates));
+    });
+
+    (stocks || []).forEach(s => {
+      const cur = util.resolveCurrency(s.currency, s.market);
+      const price = (s.currentPrice != null) ? s.currentPrice : Math.max(s.avgCost || 0, 0);
+      add(cur, util.toCNY(s.shares * price, cur, rates, s.market));
+    });
+
+    const prices = optionPrices !== undefined ? optionPrices : storage.getOptionPrices();
+    const priceMap = this._buildPriceMap(stocks, prices);
+    (options || []).filter(o => o.status === 'OPEN').forEach(o => {
+      const cur = util.resolveCurrency(o.currency, o.market);
+      const size = (o.contracts || 1) * (o.multiplier || 100);
+      const curPrice = priceMap[o.symbol];
+      let val = 0;
+      if (curPrice && curPrice > 0) {
+        const intrinsic = o.type === 'PUT'
+          ? Math.max((o.strike || 0) - curPrice, 0)
+          : Math.max(curPrice - (o.strike || 0), 0);
+        val = (o.direction === 'SELL' ? -intrinsic : intrinsic) * size;
+      } else {
+        val = (o.direction === 'SELL' ? -(o.premium || 0) : (o.premium || 0)) * size;
+      }
+      add(cur, util.toCNY(val, cur, rates, o.market));
+    });
+
+    const total = Object.values(buckets).reduce((s, v) => s + Math.max(v, 0), 0);
+    if (total <= 0) return [];
+    const meta = {
+      CNY: { label: 'CNY 人民币', short: 'CNY', color: '#F5475B' },
+      USD: { label: 'USD 美元', short: 'USD', color: '#3B82F6' },
+      HKD: { label: 'HKD 港币', short: 'HKD', color: '#00D964' }
+    };
+    return ['CNY', 'USD', 'HKD']
+      .filter(k => buckets[k] > 0)
+      .map(k => ({
+        currency: k,
+        label: meta[k].label,
+        short: meta[k].short,
+        color: meta[k].color,
+        valueCNY: buckets[k],
+        percent: (buckets[k] / total * 100).toFixed(1)
+      }))
+      .sort((a, b) => b.valueCNY - a.valueCNY);
+  },
+
+  /**
+   * 同币种现金 vs 进行中 Sell PUT 行权义务覆盖率
+   */
+  calcOptionCoverageByCurrency(cash, options) {
+    const liabByCur = {};
+    (options || []).filter(o => o.status === 'OPEN' && o.direction === 'SELL' && o.type === 'PUT').forEach(o => {
+      const cur = util.resolveCurrency(o.currency, o.market);
+      const size = (o.contracts || 1) * (o.multiplier || 100);
+      liabByCur[cur] = (liabByCur[cur] || 0) + (o.strike || 0) * size;
+    });
+    const curs = Object.keys(liabByCur);
+    if (curs.length === 0) return [];
+
+    const cashByCur = {};
+    (cash || []).forEach(c => {
+      if (c.excluded) return;
+      const cur = util.resolveCurrency(c.currency);
+      cashByCur[cur] = (cashByCur[cur] || 0) + (Number(c.amount) || 0);
+    });
+
+    return curs.map(cur => {
+      const liability = liabByCur[cur];
+      const cashAmt = cashByCur[cur] || 0;
+      const ratio = liability > 0 ? cashAmt / liability : 0;
+      return {
+        currency: cur,
+        cash: cashAmt,
+        liability,
+        ratio,
+        percent: (ratio * 100).toFixed(0),
+        sufficient: cashAmt >= liability,
+        diff: cashAmt - liability
+      };
+    });
   },
 
   /**
@@ -1549,8 +1720,11 @@ const dashboardPage = {
     const result = calc.calcTotalAsset(data.cash, data.stocks, data.options, rates, optionPrices);
     const yearInfo = calc.calcYearReturn(data.snapshots, result.total);
     const yearlyInfo = calc.calcYearlyReturns(data.snapshots, result.total);
-    const allocation = calc.calcAllocation(result.cashTotal, result.stockTotal, result.optionTotal, result.openSellLiability);
+    const allocation = calc.calcAllocation(result.cashTotal, result.stockTotal, result.optionTotal, result.openSellLiability, result.total);
+    const currencyExposure = calc.calcCurrencyExposure(data.cash, data.stocks, data.options, rates, optionPrices);
+    const optionCoverage = calc.calcOptionCoverageByCurrency(data.cash, data.options);
     const holdings = calc.calcHoldingPercent(data.stocks, data.options, data.dividends, rates, result.total);
+    const isPrivate = util.isPrivacyMode();
 
     const netCash = result.cashTotal - result.openSellLiability;
     const liabilityDisplay = util.formatMoney(result.openSellLiability, 'CNY');
@@ -1599,10 +1773,30 @@ const dashboardPage = {
       });
 
       const overflowItem = allocation.find(a => a.overflowed);
-      const warningHtml = overflowItem
-        ? '<div style="margin-top:6px;font-size:11px;color:var(--red);font-weight:500">⚠ 行权义务超出现金，请注意风险</div>'
-        : '';
-      allocHtml = '<div class="card"><div class="card-title">资产配置</div>' + rows + warningHtml + '</div>';
+      const shortCurItems = optionCoverage.filter(c => !c.sufficient);
+      let warningHtml = '';
+      if (overflowItem) {
+        warningHtml += '<div style="margin-top:6px;font-size:11px;color:var(--red);font-weight:500">⚠ 行权义务超出总现金，请注意风险</div>';
+      }
+      shortCurItems.forEach(sc => {
+        warningHtml += '<div style="margin-top:4px;font-size:11px;color:var(--orange);font-weight:500">⚠ ' + sc.currency + ' 现金覆盖 Put 行权义务 ' + sc.percent + '%（缺口 ' + util.maskMoney(util.currencySymbol(sc.currency) + util.formatNumber(Math.abs(sc.diff))) + '）</div>';
+      });
+
+      let curExpHtml = '';
+      if (currencyExposure.length > 0) {
+        const segs = currencyExposure.map(c =>
+          '<div style="width:' + c.percent + '%;background:' + c.color + '" title="' + c.label + ' ' + c.percent + '%"></div>'
+        ).join('');
+        const legends = currencyExposure.map(c =>
+          '<span><span class="legend-dot" style="background:' + c.color + '"></span>' + c.short + ' ' + c.percent + '%</span>'
+        ).join('');
+        curExpHtml = '<div style="margin-top:12px;padding-top:10px;border-top:0.5px solid var(--border)">' +
+          '<div style="font-size:12px;color:var(--text-secondary);margin-bottom:6px;font-weight:500">币种敞口</div>' +
+          '<div class="currency-bar">' + segs + '</div>' +
+          '<div class="currency-legend">' + legends + '</div></div>';
+      }
+
+      allocHtml = '<div class="card"><div class="card-title">资产配置</div>' + rows + warningHtml + curExpHtml + '</div>';
     }
 
     let holdingsHtml = '';
@@ -1676,7 +1870,10 @@ const dashboardPage = {
         '</div>';
     }
 
-    return '<div class="page-header">持仓全景</div>' +
+    return '<div class="page-header flex-between">' +
+      '<span>持仓全景</span>' +
+      '<button class="privacy-btn ' + (isPrivate ? 'active' : '') + '" onclick="dashboardPage.togglePrivacy()" title="隐私模式">' +
+      (isPrivate ? '🙈 已隐藏' : '👁 隐私') + '</button></div>' +
       '<div class="card">' +
       '<div class="card-title">总资产 (CNY)</div>' +
       '<div class="money-large">' + util.formatMoney(result.total, 'CNY') + '</div>' +
@@ -1694,6 +1891,11 @@ const dashboardPage = {
 
   toggleYearly() {
     this._showYearly = !this._showYearly;
+    router.refresh();
+  },
+
+  togglePrivacy() {
+    util.setPrivacyMode(!util.isPrivacyMode());
     router.refresh();
   },
 
@@ -1758,8 +1960,10 @@ const dashboardPage = {
     const maxV = rawMax + padRatio;
     const range = maxV - minV || 1;
 
+    const isPrivate = util.isPrivacyMode();
     // 计算纵坐标宽度
     const formatAxisVal = (v) => {
+      if (isPrivate) return '****';
       const abs = Math.abs(v);
       if (abs >= 1e8) return (v / 1e8).toFixed(1) + '亿';
       if (abs >= 1e4) return (v / 1e4).toFixed(1) + '万';
@@ -1961,7 +2165,7 @@ const cashPage = {
             ${c.note ? `<span style="font-size:11px;color:var(--text-secondary)">${util.esc(c.note)}</span>` : ''}
           </div>
           <div style="text-align:right">
-            <div class="money-small">${util.formatNumber(c.amount)}</div>
+            <div class="money-small">${util.maskMoney(util.formatNumber(c.amount))}</div>
           </div>
         </div>`;
     }).join('');
@@ -2068,6 +2272,7 @@ const cashEditPage = {
     }
 
     storage.setCash(cash);
+    if (window._syncTodayAutoSnapshot) window._syncTodayAutoSnapshot();
     ui.toast(this._isEdit ? '已保存' : '已添加');
     router.navigateBack();
   },
@@ -2077,6 +2282,7 @@ const cashEditPage = {
     if (!ok) return;
     const cash = storage.getCash().filter(c => c.id !== this._params.id);
     storage.setCash(cash);
+    if (window._syncTodayAutoSnapshot) window._syncTodayAutoSnapshot();
     ui.toast('已删除');
     router.navigateBack();
   }
@@ -2144,7 +2350,7 @@ const stockPage = {
             </div>
             ${stockDiv > 0 ? `<div class="flex-col gap-2">
               <span style="color:var(--text-secondary)">累计分红</span>
-              <span class="up">+${curSym}${util.formatNumber(stockDiv)}</span>
+              <span class="up">+${util.maskMoney(curSym + util.formatNumber(stockDiv))}</span>
             </div>` : ''}
             ${hasAdjusted ? `<div class="flex-col gap-2">
               <span style="color:var(--text-secondary)">综合成本价</span>
@@ -2152,7 +2358,7 @@ const stockPage = {
             </div>` : ''}
             ${s.currentPrice ? `<div class="flex-col gap-2">
               <span style="color:var(--text-secondary)">盈亏</span>
-              <span class="${pnlClass}">${info.pnl >= 0 ? '+' : ''}${curSym}${util.formatNumber(info.pnl)} (${util.formatPercent(info.pnlPercent)})</span>
+              <span class="${pnlClass}">${util.maskMoney((info.pnl >= 0 ? '+' : '') + curSym + util.formatNumber(info.pnl))} (${util.formatPercent(info.pnlPercent)})</span>
             </div>` : ''}
           </div>
           <div style="margin-top:10px;padding-top:8px;border-top:0.5px solid var(--border);display:flex;justify-content:flex-end">
@@ -2226,6 +2432,7 @@ const stockPage = {
         if (info && info.price > 0) { optPrices[oi.symbol] = info.price; updated++; }
       });
       storage.setOptionPrices(optPrices);
+      if (window._syncTodayAutoSnapshot) window._syncTodayAutoSnapshot();
       ui.toast(`已更新 ${updated} 只标的`);
       router.refresh();
     } else {
@@ -2369,6 +2576,7 @@ const stockEditPage = {
     }
 
     storage.setStocks(stocks);
+    if (window._syncTodayAutoSnapshot) window._syncTodayAutoSnapshot();
     ui.toast(this._isEdit ? '已保存' : '已添加');
     router.navigateBack();
   },
@@ -2380,6 +2588,7 @@ const stockEditPage = {
     storage.setStocks(stocks);
     const divs = storage.getDividends().filter(d => d.stockId !== this._params.id);
     storage.setDividends(divs);
+    if (window._syncTodayAutoSnapshot) window._syncTodayAutoSnapshot();
     ui.toast('已删除');
     router.navigateBack();
   }
@@ -2497,6 +2706,7 @@ const dividendEditPage = {
       }
     }
 
+    if (window._syncTodayAutoSnapshot) window._syncTodayAutoSnapshot();
     ui.toast(cashId ? '已记录分红并同步到现金' : '已记录分红');
     router.navigateBack();
   }
@@ -2514,12 +2724,14 @@ const optionsPage = {
   render() {
     const options = storage.getOptions();
     const stocks = storage.getStocks();
+    const cash = storage.getCash();
     const optionPrices = storage.getOptionPrices();
     const settings = storage.getSettings();
     const rates = settings.exchangeRates || { USD_CNY: 7.24, HKD_CNY: 0.93 };
     const pnlCNY = calc.calcOptionPnlCNY(options, rates);
     const unrealizedPnl = calc.calcOptionUnrealizedPnl(options, stocks, rates, optionPrices);
     const monthPnl = this._calcMonthPnl(options, rates);
+    const coverageList = calc.calcOptionCoverageByCurrency(cash, options);
 
     // 构建股价映射（持仓股价 + 期权额外股价）
     const priceMap = {};
@@ -2544,12 +2756,33 @@ const optionsPage = {
         const cur = util.resolveCurrency(o.currency, o.market);
         const curSym = util.currencySymbol(cur);
 
-        // 单笔盈亏展示：进行中显示正股现价 + 浮动盈亏，已结束显示已实现盈亏（原币种 + CNY）
+        // 单笔盈亏与风控标签：进行中显示到期倒计时、价内/价外、正股现价 + 浮动盈亏
         let pnlHtml = '';
+        let riskBadgesHtml = '';
         if (o.status === 'OPEN') {
+          if (o.expiry) {
+            const todayStr = util.formatDate(new Date());
+            const dte = Math.round((new Date(o.expiry) - new Date(todayStr)) / 86400000);
+            if (dte <= 0) {
+              riskBadgesHtml += '<span class="badge badge-danger">已到期</span>';
+            } else if (dte <= 14) {
+              riskBadgesHtml += '<span class="badge badge-warn">剩' + dte + '天</span>';
+            } else {
+              riskBadgesHtml += '<span class="badge badge-expired">剩' + dte + '天</span>';
+            }
+          }
+
           const curPrice = priceMap[o.symbol];
           const singlePnl = calc.calcSingleOptionUnrealizedPnl(o, curPrice);
           if (curPrice && curPrice > 0) {
+            const strike = o.strike || 0;
+            if (strike > 0) {
+              const isITM = o.type === 'PUT' ? (curPrice < strike) : (curPrice > strike);
+              const distPct = (Math.abs(curPrice - strike) / strike * 100).toFixed(1);
+              riskBadgesHtml += isITM
+                ? '<span class="badge badge-danger">价内 ' + distPct + '%</span>'
+                : '<span class="badge badge-safe">价外 ' + distPct + '%</span>';
+            }
             pnlHtml += '<div class="flex-col gap-2"><span style="color:var(--text-secondary)">正股现价</span>' +
               '<span>' + curSym + util.formatNumber(curPrice) + '</span></div>';
           }
@@ -2559,7 +2792,7 @@ const optionsPage = {
             const cnyVal = util.toCNY(singlePnl, o.currency, rates, o.market);
             const cnyHint = cur !== 'CNY' ? ' (' + util.formatMoney(cnyVal, 'CNY') + ')' : '';
             pnlHtml += '<div class="flex-col gap-2"><span style="color:var(--text-secondary)">浮动盈亏</span>' +
-              '<span class="' + cls + '">' + sign + curSym + util.formatNumber(singlePnl) + cnyHint + '</span></div>';
+              '<span class="' + cls + '">' + util.maskMoney(sign + curSym + util.formatNumber(singlePnl)) + cnyHint + '</span></div>';
           } else {
             pnlHtml += '<div class="flex-col gap-2"><span style="color:var(--text-secondary)">浮动盈亏</span>' +
               '<span style="color:var(--text-tertiary)">待刷新行情</span></div>';
@@ -2571,17 +2804,18 @@ const optionsPage = {
           const sign = realized >= 0 ? '+' : '';
           const cnyHint = cur !== 'CNY' ? ' (' + util.formatMoney(realizedCNY, 'CNY') + ')' : '';
           pnlHtml = '<div class="flex-col gap-2"><span style="color:var(--text-secondary)">已实现盈亏</span>' +
-            '<span class="' + cls + '">' + sign + curSym + util.formatNumber(realized) + cnyHint + '</span></div>';
+            '<span class="' + cls + '">' + util.maskMoney(sign + curSym + util.formatNumber(realized)) + cnyHint + '</span></div>';
         }
 
         itemsHtml += '<div class="card" onclick="optionsPage.onEdit(\'' + o.id + '\')" style="cursor:pointer">' +
           '<div class="flex-between">' +
-          '<div class="flex-row gap-8">' +
-          '<span style="font-size:15px;font-weight:600">' + util.esc(o.name || o.symbol) + '</span>' +
+          '<div class="flex-row gap-4" style="flex-wrap:wrap">' +
+          '<span style="font-size:15px;font-weight:600;margin-right:4px">' + util.esc(o.name || o.symbol) + '</span>' +
           '<span class="badge ' + statusClass + '">' + statusText + '</span>' +
           '<span class="badge badge-expired">' + cur + '</span>' +
+          riskBadgesHtml +
           '</div>' +
-          '<span style="font-size:12px;color:var(--text-secondary)">' + dirLabel + ' ' + typeLabel + '</span>' +
+          '<span style="font-size:12px;color:var(--text-secondary);flex-shrink:0">' + dirLabel + ' ' + typeLabel + '</span>' +
           '</div>' +
           '<div style="margin-top:8px;display:flex;gap:14px;font-size:12px;flex-wrap:wrap">' +
           '<div class="flex-col gap-2"><span style="color:var(--text-secondary)">行权价</span><span>' + curSym + util.formatNumber(o.strike) + '</span></div>' +
@@ -2600,6 +2834,23 @@ const optionsPage = {
     const unrealizedClass = unrealizedPnl >= 0 ? 'up' : 'down';
     const monthClass = monthPnl >= 0 ? 'up' : 'down';
 
+    let coverageHtml = '';
+    if (coverageList.length > 0) {
+      const covRows = coverageList.map(c => {
+        const sym = util.currencySymbol(c.currency);
+        const cls = c.sufficient ? 'down' : 'up';
+        const statusBadge = c.sufficient
+          ? '<span class="badge badge-safe">覆盖 ' + c.percent + '%</span>'
+          : '<span class="badge badge-danger">不足 ' + c.percent + '%</span>';
+        return '<div class="flex-between" style="font-size:12px;margin-top:6px">' +
+          '<span style="color:var(--text-secondary)">' + c.currency + ' 现金 ' + util.maskMoney(sym + util.formatNumber(c.cash, 0)) + ' / Put义务 ' + util.maskMoney(sym + util.formatNumber(c.liability, 0)) + '</span>' +
+          statusBadge + '</div>';
+      }).join('');
+      coverageHtml = '<div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border)">' +
+        '<div style="font-size:11px;color:var(--text-secondary);font-weight:500">同币种现金保证金覆盖</div>' +
+        covRows + '</div>';
+    }
+
     return '<div class="page-header">期权</div>' +
       '<div class="card">' +
       '<div class="flex-between">' +
@@ -2612,7 +2863,7 @@ const optionsPage = {
       '<div class="flex-col gap-4"><span style="font-size:12px;color:var(--text-secondary)">本月已实现 (CNY)</span>' +
       '<span class="money-small ' + monthClass + '">' + util.formatMoney(monthPnl, 'CNY') + '</span></div>' +
       (openList.length > 0 ? '<button class="btn-secondary" onclick="stockPage.refreshPrices()" style="font-size:12px;padding:6px 12px">🔄 刷新行情</button>' : '') +
-      '</div></div>' +
+      '</div>' + coverageHtml + '</div>' +
       '<div class="segment-tabs">' +
       '<div class="segment-tab ' + (this._tab === 'open' ? 'active' : '') + '" onclick="optionsPage.switchTab(\'open\')">进行中 (' + openList.length + ')</div>' +
       '<div class="segment-tab ' + (this._tab === 'close' ? 'active' : '') + '" onclick="optionsPage.switchTab(\'close\')">已结束 (' + closedList.length + ')</div>' +
@@ -2721,9 +2972,19 @@ const optionEditPage = {
       '<input class="form-input" id="opt-closedate" type="date" value="' + (item.closeDate || '') + '"></div>' +
       '<div class="form-group"><label class="form-label">备注</label>' +
       '<input class="form-input" id="opt-note" value="' + util.esc(item.note || '') + '"></div>' +
-      '<button class="btn-primary" onclick="optionEditPage.save()" style="margin-top:20px">' + (isEdit ? '保存修改' : '添加') + '</button>' +
+      '<div class="form-group"><div class="switch-wrap"><div>' +
+      '<div class="form-label" style="margin-bottom:2px">不摊薄正股成本</div>' +
+      '<div style="font-size:11px;color:var(--text-secondary)">开启后该期权权利金不再计入股票「综合成本价」（已行权卖出正股建议开启）</div></div>' +
+      '<div class="switch ' + ((item.excludeFromCost === true || (item.excludeFromCost === undefined && item.status === 'ASSIGNED' && item.direction === 'SELL' && item.type === 'CALL')) ? 'on' : '') + '" id="opt-exclude-cost" onclick="optionEditPage.toggleExcludeCost()"></div>' +
+      '</div></div>' +
+      '<button class="btn-primary" onclick="optionEditPage.save()" style="margin-top:16px">' + (isEdit ? '保存修改' : '添加') + '</button>' +
       (isEdit ? '<button class="btn-danger" onclick="optionEditPage.del()" style="margin-top:12px;width:100%">删除</button>' : '') +
       '</div>';
+  },
+
+  toggleExcludeCost() {
+    const el = document.getElementById('opt-exclude-cost');
+    if (el) el.classList.toggle('on');
   },
 
   onMarketChange() {
@@ -2769,6 +3030,8 @@ const optionEditPage = {
       closeDate = (status === 'EXPIRED' && expiry) ? expiry : util.formatDate(new Date());
     }
     const note = document.getElementById('opt-note').value.trim();
+    const excludeCostEl = document.getElementById('opt-exclude-cost');
+    const excludeFromCost = excludeCostEl ? excludeCostEl.classList.contains('on') : false;
 
     if (!symbol) return ui.toast('请输入股票代码');
     if (isNaN(strike) || strike <= 0) return ui.toast('请输入有效行权价');
@@ -2776,7 +3039,7 @@ const optionEditPage = {
     if (!openDate) return ui.toast('请选择开仓日期');
 
     const options = storage.getOptions();
-    const obj = { symbol, name, type, direction, strike, premium, contracts, multiplier, expiry, openDate, currency, market, status, closePremium, closeDate, note };
+    const obj = { symbol, name, type, direction, strike, premium, contracts, multiplier, expiry, openDate, currency, market, status, closePremium, closeDate, note, excludeFromCost };
 
     if (this._isEdit) {
       const idx = options.findIndex(o => o.id === this._params.id);
@@ -2787,6 +3050,7 @@ const optionEditPage = {
     }
 
     storage.setOptions(options);
+    if (window._syncTodayAutoSnapshot) window._syncTodayAutoSnapshot();
     ui.toast(this._isEdit ? '已保存' : '已添加');
     router.navigateBack();
   },
@@ -2796,6 +3060,7 @@ const optionEditPage = {
     if (!ok) return;
     const options = storage.getOptions().filter(o => o.id !== this._params.id);
     storage.setOptions(options);
+    if (window._syncTodayAutoSnapshot) window._syncTodayAutoSnapshot();
     ui.toast('已删除');
     router.navigateBack();
   }
@@ -2948,6 +3213,21 @@ const profilePage = {
     const settings = storage.getSettings();
     const rates = settings.exchangeRates || { USD_CNY: 7.24, HKD_CNY: 0.93 };
 
+    // 备份状态提醒
+    let backupDesc = '从未备份';
+    let needBackupRemind = true;
+    const hasData = storage.getStocks().length > 0 || storage.getCash().length > 0;
+    if (settings.lastFullBackupAt) {
+      const diffDays = Math.floor((Date.now() - new Date(settings.lastFullBackupAt).getTime()) / 86400000);
+      if (diffDays <= 0) { backupDesc = '今天已备份'; needBackupRemind = false; }
+      else if (diffDays < 14) { backupDesc = diffDays + ' 天前备份'; needBackupRemind = false; }
+      else { backupDesc = diffDays + ' 天前备份'; needBackupRemind = true; }
+    }
+    const backupBanner = (hasData && needBackupRemind)
+      ? '<div class="backup-banner"><span>⚠ ' + (settings.lastFullBackupAt ? ('已超过 14 天未导出备份（' + backupDesc + '），建议及时备份防丢') : '数据仅保存在本机浏览器，建议定期导出 JSON 备份防丢') + '</span>' +
+        '<button class="btn-inline" style="flex-shrink:0;color:var(--orange);border-color:rgba(245,166,35,0.4);background:rgba(245,166,35,0.12)" onclick="profilePage.exportData()">立即备份</button></div>'
+      : '';
+
     return '<div class="page-header" style="text-align:center;padding-top:30px">' +
       '<div style="margin-bottom:8px"><svg width="72" height="72" viewBox="0 0 192 192" xmlns="http://www.w3.org/2000/svg">' +
       '<defs><linearGradient id="gG" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#F5D77A"/><stop offset="50%" stop-color="#C9A94E"/><stop offset="100%" stop-color="#A07C2A"/></linearGradient></defs>' +
@@ -2960,6 +3240,7 @@ const profilePage = {
       '</svg></div>' +
       '<div style="font-size:20px;font-weight:700">持仓全景</div>' +
       '<div style="font-size:13px;color:var(--text-secondary);margin-top:4px">个人资产管理工具</div></div>' +
+      backupBanner +
 
       '<div class="cell-group">' +
       '<div class="cell-item" onclick="profilePage.editRates()"><div class="cell-left">' +
@@ -2978,7 +3259,7 @@ const profilePage = {
       '<span class="cell-arrow">&#8250;</span></div></div>' +
       '<div class="cell-item" onclick="profilePage.exportData()"><div class="cell-left">' +
       '<span class="cell-icon">&#128228;</span><span class="cell-title">导出备份</span></div>' +
-      '<div class="cell-right"><span class="cell-desc">保存为 JSON 文件</span>' +
+      '<div class="cell-right"><span class="cell-desc" style="' + (needBackupRemind && hasData ? 'color:var(--orange)' : '') + '">' + backupDesc + '</span>' +
       '<span class="cell-arrow">&#8250;</span></div></div>' +
       '<div class="cell-item" onclick="profilePage.importData()"><div class="cell-left">' +
       '<span class="cell-icon">&#128229;</span><span class="cell-title">导入恢复</span></div>' +
@@ -3001,7 +3282,7 @@ const profilePage = {
       '<span class="cell-arrow">&#8250;</span></div></div>' +
       '<div class="cell-item" onclick="profilePage.about()"><div class="cell-left">' +
       '<span class="cell-icon">&#8505;&#65039;</span><span class="cell-title">关于</span></div>' +
-      '<div class="cell-right"><span class="cell-desc">v1.1.0</span>' +
+      '<div class="cell-right"><span class="cell-desc">v1.2.0</span>' +
       '<span class="cell-arrow">&#8250;</span></div></div></div>';
   },
 
@@ -3020,6 +3301,7 @@ const profilePage = {
 
     settings.exchangeRates = { USD_CNY: usdCny, HKD_CNY: hkdCny };
     storage.setSettings(settings);
+    if (window._syncTodayAutoSnapshot) window._syncTodayAutoSnapshot();
     ui.toast('汇率已更新');
     router.refresh();
   },
@@ -3031,6 +3313,7 @@ const profilePage = {
       const settings = storage.getSettings();
       settings.exchangeRates = rates;
       storage.setSettings(settings);
+      if (window._syncTodayAutoSnapshot) window._syncTodayAutoSnapshot();
       ui.toast('汇率已更新');
       router.refresh();
     } else {
@@ -3044,15 +3327,20 @@ const profilePage = {
 
   exportData() {
     const data = storage.getData();
+    const nowIso = new Date().toISOString();
+    const settings = data.settings || {};
+    settings.lastFullBackupAt = nowIso;
+    storage.setSettings(settings);
+
     const exportObj = {
-      exportTime: new Date().toISOString(),
-      version: '1.1.0',
+      exportTime: nowIso,
+      version: '1.2.0',
       cash: data.cash,
       stocks: data.stocks,
       options: data.options,
       dividends: data.dividends || [],
       snapshots: data.snapshots,
-      settings: data.settings
+      settings
     };
     const json = JSON.stringify(exportObj, null, 2);
     const blob = new Blob([json], { type: 'application/json' });
@@ -3063,6 +3351,7 @@ const profilePage = {
     a.click();
     URL.revokeObjectURL(url);
     ui.toast('导出成功');
+    router.refresh();
   },
 
   importData() {
@@ -3178,7 +3467,7 @@ const profilePage = {
   },
 
   about() {
-    ui.alert('关于持仓全景', '版本: v1.1.0\n\n多币种资产仪表盘，支持现金、美港股、分红、期权的统一追踪与配置分析。\n\nPWA 版本，添加到主屏幕即可离线使用。');
+    ui.alert('关于持仓全景', '版本: v1.2.0\n\n多币种资产仪表盘，支持现金、美港股、分红、期权风控与历年年化追踪。\n\nPWA 版本，添加到主屏幕即可离线使用。');
   }
 };
 
@@ -3202,6 +3491,7 @@ router.register('profile', profilePage);
 
   // 自动刷新行情和汇率
   window._appAutoRefresh = autoRefresh;
+  window._syncTodayAutoSnapshot = autoSnapshot;
   autoRefresh();
 
   function autoRefresh() {
@@ -3275,7 +3565,9 @@ router.register('profile', profilePage);
   function autoSnapshot() {
     var today = util.formatDate(new Date());
     var snapshots = storage.getSnapshots();
-    if (snapshots.some(function(s) { return s.date === today; })) return;
+    var existingIdx = snapshots.findIndex(function(s) { return s.date === today; });
+    // 如果今天已有手动快照，不覆盖；如果今天只有自动快照，静默更新为最新值
+    if (existingIdx >= 0 && !snapshots[existingIdx].auto) return;
 
     var data = storage.getData();
     var settings = data.settings || {};
@@ -3284,8 +3576,8 @@ router.register('profile', profilePage);
     if (result.total <= 0) return;
 
     var optionPnl = calc.calcOptionPnlCNY(data.options, rates);
-    snapshots.push({
-      id: util.generateId(),
+    var snapObj = {
+      id: existingIdx >= 0 ? snapshots[existingIdx].id : util.generateId(),
       date: today,
       total: result.total,
       cashTotal: result.cashTotal,
@@ -3294,8 +3586,14 @@ router.register('profile', profilePage);
       optionPnl: optionPnl,
       rates: { USD_CNY: rates.USD_CNY, HKD_CNY: rates.HKD_CNY },
       auto: true,
-      createdAt: new Date().toISOString()
-    });
+      createdAt: existingIdx >= 0 ? snapshots[existingIdx].createdAt : new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+    if (existingIdx >= 0) {
+      snapshots[existingIdx] = snapObj;
+    } else {
+      snapshots.push(snapObj);
+    }
     snapshots.sort(function(a, b) { return (a.date || '').localeCompare(b.date || ''); });
 
     // 压缩：保留近30天全部、手动快照、全库最早一条快照、以及每年/每月最后一条快照
