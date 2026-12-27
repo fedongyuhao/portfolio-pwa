@@ -1,4 +1,4 @@
-const CACHE_NAME = 'portfolio-pwa-v1.3.2';
+const CACHE_NAME = 'portfolio-pwa-v1.4.0';
 const CORE_ASSETS = ['./', './index.html', './manifest.json', './icon-192.png'];
 
 self.addEventListener('install', event => {

@@ -570,6 +570,21 @@ html::-webkit-scrollbar, body::-webkit-scrollbar { display: none; }
   justify-content: space-between;
   gap: 10px;
 }
+.readonly-bar {
+  margin: 6px 16px 2px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: rgba(59,130,246,0.1);
+  border: 0.5px solid rgba(59,130,246,0.25);
+  color: var(--accent);
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+body.readonly-mode .fab-bottom { display: none !important; }
+body.readonly-mode .owner-only { display: none !important; }
 
 /* === 个股占比 === */
 .holding-item {
@@ -1553,6 +1568,252 @@ const calc = {
   }
 };
 /**
+ * 持仓全景 PWA - 云端加密同步与家人只读共享（GitHub Secret Gist + AES-256-GCM）
+ */
+const cloudSync = (() => {
+  const SYNC_KEY = 'cloud_sync_config';
+  const GIST_FILENAME = 'portfolio.enc.json';
+  let _pushTimer = null;
+
+  function getConfig() {
+    try {
+      const raw = localStorage.getItem(SYNC_KEY);
+      return raw ? JSON.parse(raw) : { mode: 'owner', token: '', gistId: '', encKey: '', autoPush: true, lastSyncAt: null };
+    } catch (e) {
+      return { mode: 'owner', token: '', gistId: '', encKey: '', autoPush: true, lastSyncAt: null };
+    }
+  }
+
+  function setConfig(cfg) {
+    try { localStorage.setItem(SYNC_KEY, JSON.stringify(cfg)); } catch (e) {}
+    applyBodyClass();
+  }
+
+  function isReadOnly() {
+    return getConfig().mode === 'readonly';
+  }
+
+  function applyBodyClass() {
+    if (typeof document !== 'undefined' && document.body) {
+      document.body.classList.toggle('readonly-mode', isReadOnly());
+    }
+  }
+
+  // Base64URL helpers
+  function toBase64Url(bytes) {
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  function fromBase64Url(str) {
+    let b64 = str.replace(/-/g, '+').replace(/_/g, '/');
+    while (b64.length % 4) b64 += '=';
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function generateEncKey() {
+    const bytes = new Uint8Array(32);
+    crypto.getRandomValues(bytes);
+    return toBase64Url(bytes);
+  }
+
+  async function importKey(keyStr) {
+    const raw = fromBase64Url(keyStr);
+    return crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+  }
+
+  async function encryptPayload(obj, keyStr) {
+    const key = await importKey(keyStr);
+    const iv = new Uint8Array(12);
+    crypto.getRandomValues(iv);
+    const plain = new TextEncoder().encode(JSON.stringify(obj));
+    const cipherBuf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plain);
+    return {
+      v: 1,
+      alg: 'AES-256-GCM',
+      iv: toBase64Url(iv),
+      ct: toBase64Url(new Uint8Array(cipherBuf)),
+      updatedAt: new Date().toISOString()
+    };
+  }
+
+  async function decryptPayload(encObj, keyStr) {
+    const key = await importKey(keyStr);
+    const iv = fromBase64Url(encObj.iv);
+    const ct = fromBase64Url(encObj.ct);
+    const plainBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ct);
+    return JSON.parse(new TextDecoder().decode(plainBuf));
+  }
+
+  /**
+   * 写入端：加密并推送到 GitHub Secret Gist
+   */
+  async function push(silent = false) {
+    const cfg = getConfig();
+    if (cfg.mode === 'readonly') return false;
+    if (!cfg.token) {
+      if (!silent) ui.toast('请先配置 GitHub Token');
+      return false;
+    }
+    if (!cfg.encKey) {
+      cfg.encKey = generateEncKey();
+      setConfig(cfg);
+    }
+
+    const data = storage.getData();
+    const payload = {
+      version: '1.4.0',
+      cash: data.cash,
+      stocks: data.stocks,
+      options: data.options,
+      dividends: data.dividends || [],
+      snapshots: data.snapshots,
+      settings: data.settings,
+      optionPrices: storage.getOptionPrices(),
+      syncedAt: new Date().toISOString()
+    };
+
+    try {
+      if (!silent) ui.toast('正在加密同步...');
+      const encrypted = await encryptPayload(payload, cfg.encKey);
+      const body = {
+        description: '持仓全景加密数据（请勿手动修改）',
+        public: false,
+        files: { [GIST_FILENAME]: { content: JSON.stringify(encrypted) } }
+      };
+
+      const isCreate = !cfg.gistId;
+      const url = isCreate
+        ? 'https://api.github.com/gists'
+        : 'https://api.github.com/gists/' + encodeURIComponent(cfg.gistId);
+      const resp = await fetch(url, {
+        method: isCreate ? 'POST' : 'PATCH',
+        headers: {
+          'Authorization': 'Bearer ' + cfg.token.trim(),
+          'Accept': 'application/vnd.github+json',
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(body)
+      });
+      if (!resp.ok) {
+        const errText = await resp.text();
+        console.error('[CloudSync] Push failed:', resp.status, errText);
+        if (!silent) ui.toast('同步失败 (' + resp.status + ')，请检查 Token 权限');
+        return false;
+      }
+      const resJson = await resp.json();
+      cfg.gistId = resJson.id || cfg.gistId;
+      cfg.lastSyncAt = new Date().toISOString();
+      setConfig(cfg);
+      if (!silent) ui.toast('已加密同步到云端');
+      return true;
+    } catch (e) {
+      console.error('[CloudSync] Push error:', e);
+      if (!silent) ui.toast('网络异常，同步失败');
+      return false;
+    }
+  }
+
+  /**
+   * 防抖自动静默同步（仅在已配置 Token 且开启 autoPush 时触发）
+   */
+  function schedulePush() {
+    const cfg = getConfig();
+    if (cfg.mode === 'readonly' || !cfg.token || !cfg.autoPush) return;
+    clearTimeout(_pushTimer);
+    _pushTimer = setTimeout(() => { push(true); }, 2000);
+  }
+
+  /**
+   * 读取端（家人只读或新设备拉取）：无需 Token，从 Secret Gist 拉取并本地解密
+   */
+  async function pull(silent = false) {
+    const cfg = getConfig();
+    if (!cfg.gistId || !cfg.encKey) {
+      if (!silent) ui.toast('未配置同步信息');
+      return false;
+    }
+    try {
+      if (!silent) ui.toast('正在拉取最新数据...');
+      const headers = { 'Accept': 'application/vnd.github+json' };
+      if (cfg.token) headers['Authorization'] = 'Bearer ' + cfg.token.trim();
+      const resp = await fetch('https://api.github.com/gists/' + encodeURIComponent(cfg.gistId) + '?t=' + Date.now(), { headers });
+      if (!resp.ok) {
+        console.error('[CloudSync] Pull failed:', resp.status);
+        if (!silent) ui.toast('拉取失败 (' + resp.status + ')');
+        return false;
+      }
+      const gist = await resp.json();
+      const file = gist.files && gist.files[GIST_FILENAME];
+      if (!file || !file.content) {
+        if (!silent) ui.toast('云端暂无数据');
+        return false;
+      }
+      const encObj = JSON.parse(file.content);
+      const data = await decryptPayload(encObj, cfg.encKey);
+      storage.importData(data);
+      if (data.optionPrices) storage.setOptionPrices(data.optionPrices);
+      cfg.lastSyncAt = new Date().toISOString();
+      setConfig(cfg);
+      if (!silent) ui.toast('已同步最新持仓');
+      router.refresh();
+      return true;
+    } catch (e) {
+      console.error('[CloudSync] Pull error:', e);
+      if (!silent) ui.toast('解密或拉取失败，请检查链接是否完整');
+      return false;
+    }
+  }
+
+  /**
+   * 生成家人只读链接（不含 GitHub Token，仅含 Gist ID 与解密密钥，放在 URL hash 中）
+   */
+  function getFamilyShareUrl() {
+    const cfg = getConfig();
+    if (!cfg.gistId || !cfg.encKey) return '';
+    const base = window.location.origin + window.location.pathname;
+    return base + '#view=' + encodeURIComponent(cfg.gistId) + '.' + encodeURIComponent(cfg.encKey);
+  }
+
+  /**
+   * 启动时检查 URL hash 是否为家人只读链接 (#view=gistId.encKey)
+   */
+  function checkIncomingShareHash() {
+    const hash = window.location.hash || '';
+    if (!hash.startsWith('#view=')) return false;
+    const raw = hash.slice(6);
+    const dotIdx = raw.indexOf('.');
+    if (dotIdx <= 0) return false;
+    const gistId = decodeURIComponent(raw.slice(0, dotIdx));
+    const encKey = decodeURIComponent(raw.slice(dotIdx + 1));
+    if (!gistId || !encKey) return false;
+
+    setConfig({
+      mode: 'readonly',
+      token: '',
+      gistId,
+      encKey,
+      autoPush: false,
+      lastSyncAt: null
+    });
+    // 清理地址栏中的密钥，避免截图泄露
+    try {
+      history.replaceState(null, '', window.location.pathname + window.location.search);
+    } catch (e) {}
+    return true;
+  }
+
+  return {
+    getConfig, setConfig, isReadOnly, applyBodyClass,
+    generateEncKey, encryptPayload, decryptPayload,
+    push, pull, schedulePush, getFamilyShareUrl, checkIncomingShareHash
+  };
+})();
+/**
  * 持仓全景 PWA - API 接口层（腾讯财经 + exchangerate-api）
  */
 const api = {
@@ -1764,6 +2025,9 @@ const router = {
    * 进入子页面（如编辑页）
    */
   navigateTo(name, params = {}) {
+    if (cloudSync.isReadOnly() && ['cashEdit', 'stockEdit', 'dividendEdit', 'optionEdit', 'snapshot'].includes(name)) {
+      return;
+    }
     this.stack.push({ page: this.current, scroll: window.scrollY });
     const page = this.pages[name];
     if (page) {
@@ -2005,10 +2269,15 @@ const dashboardPage = {
         '</div>';
     }
 
+    const roBar = cloudSync.isReadOnly()
+      ? '<div class="readonly-bar"><span>👀 家人只读视图 · 实时同步</span><button class="btn-inline" onclick="cloudSync.pull(false).then(ok => { if(ok && window._appAutoRefresh) window._appAutoRefresh(); })">🔄 同步最新</button></div>'
+      : '';
+
     return '<div class="page-header flex-between">' +
       '<span>持仓全景</span>' +
       '<button class="privacy-btn ' + (isPrivate ? 'active' : '') + '" onclick="dashboardPage.togglePrivacy()" title="隐私模式">' +
       (isPrivate ? '🙈 已隐藏' : '👁 隐私') + '</button></div>' +
+      roBar +
       '<div class="card">' +
       '<div class="card-title">总资产 (CNY)</div>' +
       '<div class="money-large">' + util.formatMoney(result.total, 'CNY') + '</div>' +
@@ -2021,7 +2290,7 @@ const dashboardPage = {
       '<div class="summary-card"><div class="summary-label">持仓市值</div><div class="summary-value">' + util.formatMoney(result.stockTotal, 'CNY') + '</div></div>' +
       '<div class="summary-card"><div class="summary-label">行权义务</div><div class="summary-value" style="color:var(--red)">' + liabilityDisplay + '</div></div>' +
       '</div>' +
-      '<div style="padding:0 16px;margin-top:4px"><button class="btn-primary" onclick="router.navigateTo(\'snapshot\',{})">📷 记录快照</button></div>';
+      '<div class="owner-only" style="padding:0 16px;margin-top:4px"><button class="btn-primary" onclick="router.navigateTo(\'snapshot\',{})">📷 记录快照</button></div>';
   },
 
   toggleYearly() {
@@ -2509,7 +2778,7 @@ const stockPage = {
               <span class="${pnlClass}">${util.maskMoney((info.pnl >= 0 ? '+' : '') + curSym + util.formatNumber(info.pnl))} (${util.formatPercent(info.pnlPercent)})</span>
             </div>` : ''}
           </div>
-          <div style="margin-top:10px;padding-top:8px;border-top:0.5px solid var(--border);display:flex;justify-content:flex-end">
+          <div class="owner-only" style="margin-top:10px;padding-top:8px;border-top:0.5px solid var(--border);display:flex;justify-content:flex-end">
             <button class="btn-inline" onclick="event.stopPropagation();stockPage.onAddDividend('${s.id}')">+ 记录分红</button>
           </div>
         </div>`;
@@ -3349,6 +3618,7 @@ const snapshotPage = {
     });
     filtered.sort((a, b) => (a.date || '').localeCompare(b.date || ''));
     storage.setSnapshots(filtered);
+    cloudSync.schedulePush();
     ui.toast('快照已保存');
     router.navigateBack();
   }
@@ -3362,8 +3632,14 @@ const profilePage = {
   render() {
     const settings = storage.getSettings();
     const rates = settings.exchangeRates || { USD_CNY: 7.24, HKD_CNY: 0.93 };
+    const isRO = cloudSync.isReadOnly();
+    const syncCfg = cloudSync.getConfig();
 
-    // 备份状态提醒
+    const syncDesc = isRO
+      ? '家人只读模式'
+      : (syncCfg.gistId ? (syncCfg.lastSyncAt ? '已同步 · 可分享给家人' : '已配置') : '未配置');
+
+    // 备份状态提醒（仅编辑端显示）
     let backupDesc = '从未备份';
     let needBackupRemind = true;
     const hasData = storage.getStocks().length > 0 || storage.getCash().length > 0;
@@ -3373,12 +3649,12 @@ const profilePage = {
       else if (diffDays < 14) { backupDesc = diffDays + ' 天前备份'; needBackupRemind = false; }
       else { backupDesc = diffDays + ' 天前备份'; needBackupRemind = true; }
     }
-    const backupBanner = (hasData && needBackupRemind)
+    const backupBanner = (!isRO && hasData && needBackupRemind)
       ? '<div class="backup-banner"><span>⚠ ' + (settings.lastFullBackupAt ? ('已超过 14 天未导出备份（' + backupDesc + '），建议及时备份防丢') : '数据仅保存在本机浏览器，建议定期导出 JSON 备份防丢') + '</span>' +
         '<button class="btn-inline" style="flex-shrink:0;color:var(--orange);border-color:rgba(245,166,35,0.4);background:rgba(245,166,35,0.12)" onclick="profilePage.exportData()">立即备份</button></div>'
       : '';
 
-    return '<div class="page-header" style="text-align:center;padding-top:30px">' +
+    const headerHtml = '<div class="page-header" style="text-align:center;padding-top:30px">' +
       '<div style="margin-bottom:8px"><svg width="72" height="72" viewBox="0 0 192 192" xmlns="http://www.w3.org/2000/svg">' +
       '<defs><linearGradient id="gG" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#F5D77A"/><stop offset="50%" stop-color="#C9A94E"/><stop offset="100%" stop-color="#A07C2A"/></linearGradient></defs>' +
       '<rect width="192" height="192" rx="38" fill="#1A1D24"/><rect width="192" height="192" rx="38" fill="none" stroke="#C9A94E" stroke-width="1.5" opacity="0.3"/>' +
@@ -3389,8 +3665,38 @@ const profilePage = {
       '<polyline points="60,148 76,142 88,146 100,136 112,138 124,130 132,134" fill="none" stroke="url(#gG)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="0.8"/>' +
       '</svg></div>' +
       '<div style="font-size:20px;font-weight:700">持仓全景</div>' +
-      '<div style="font-size:13px;color:var(--text-secondary);margin-top:4px">个人资产管理工具</div></div>' +
+      '<div style="font-size:13px;color:var(--text-secondary);margin-top:4px">' + (isRO ? '家人只读视图' : '个人资产管理工具') + '</div></div>';
+
+    if (isRO) {
+      return headerHtml +
+        '<div class="cell-group">' +
+        '<div class="cell-item" onclick="cloudSync.pull(false).then(ok => { if(ok && window._appAutoRefresh) window._appAutoRefresh(); })"><div class="cell-left">' +
+        '<span class="cell-icon">&#9729;&#65039;</span><span class="cell-title">同步最新持仓</span></div>' +
+        '<div class="cell-right"><span class="cell-desc">从云端拉取</span><span class="cell-arrow">&#8250;</span></div></div>' +
+        '<div class="cell-item" onclick="profilePage.refreshRates()"><div class="cell-left">' +
+        '<span class="cell-icon">&#127760;</span><span class="cell-title">刷新最新汇率</span></div>' +
+        '<div class="cell-right"><span class="cell-desc">USD ' + rates.USD_CNY + ' / HKD ' + rates.HKD_CNY + '</span><span class="cell-arrow">&#8250;</span></div></div></div>' +
+        '<div class="cell-group">' +
+        '<div class="cell-item" onclick="profilePage.checkUpdate()"><div class="cell-left">' +
+        '<span class="cell-icon">&#128260;</span><span class="cell-title">检查更新</span></div>' +
+        '<div class="cell-right"><span class="cell-desc">强制刷新应用</span><span class="cell-arrow">&#8250;</span></div></div>' +
+        '<div class="cell-item" onclick="profilePage.about()"><div class="cell-left">' +
+        '<span class="cell-icon">&#8505;&#65039;</span><span class="cell-title">关于</span></div>' +
+        '<div class="cell-right"><span class="cell-desc">v1.4.0</span><span class="cell-arrow">&#8250;</span></div></div></div>' +
+        '<div class="cell-group">' +
+        '<div class="cell-item" onclick="profilePage.exitReadOnly()"><div class="cell-left">' +
+        '<span class="cell-icon">&#128275;</span><span class="cell-title" style="color:var(--text-secondary)">退出只读模式</span></div>' +
+        '<div class="cell-right"><span class="cell-arrow">&#8250;</span></div></div></div>';
+    }
+
+    return headerHtml +
       backupBanner +
+
+      '<div class="cell-group">' +
+      '<div class="cell-item" onclick="router.navigateTo(\'syncSettings\',{})"><div class="cell-left">' +
+      '<span class="cell-icon">&#9729;&#65039;</span><span class="cell-title">云端同步与家人共享</span></div>' +
+      '<div class="cell-right"><span class="cell-desc" style="' + (syncCfg.gistId ? 'color:var(--accent)' : '') + '">' + syncDesc + '</span>' +
+      '<span class="cell-arrow">&#8250;</span></div></div></div>' +
 
       '<div class="cell-group">' +
       '<div class="cell-item" onclick="profilePage.editRates()"><div class="cell-left">' +
@@ -3432,8 +3738,16 @@ const profilePage = {
       '<span class="cell-arrow">&#8250;</span></div></div>' +
       '<div class="cell-item" onclick="profilePage.about()"><div class="cell-left">' +
       '<span class="cell-icon">&#8505;&#65039;</span><span class="cell-title">关于</span></div>' +
-      '<div class="cell-right"><span class="cell-desc">v1.3.0</span>' +
+      '<div class="cell-right"><span class="cell-desc">v1.4.0</span>' +
       '<span class="cell-arrow">&#8250;</span></div></div></div>';
+  },
+
+  async exitReadOnly() {
+    const ok = await ui.confirm('退出只读模式', '退出后本机将切换回独立编辑模式，不再自动拉取云端共享数据。确定退出？');
+    if (!ok) return;
+    cloudSync.setConfig({ mode: 'owner', token: '', gistId: '', encKey: '', autoPush: true, lastSyncAt: null });
+    ui.toast('已退出只读模式');
+    router.switchTab('dashboard');
   },
 
   async editRates() {
@@ -3620,17 +3934,118 @@ const profilePage = {
   },
 
   about() {
-    ui.alert('关于持仓全景', '版本: v1.3.0\n\n多币种资产仪表盘，支持现金、工资攒钱追踪、美港股、分红、期权风控与历年年化分析。\n\nPWA 版本，添加到主屏幕即可离线使用。');
+    ui.alert('关于持仓全景', '版本: v1.4.0\n\n多币种资产仪表盘，支持现金、美港股、分红、期权风控、历年年化分析与加密云端共享。\n\nPWA 版本，添加到主屏幕即可离线使用。');
+  }
+};
+
+const syncSettingsPage = {
+  _params: {},
+
+  render() {
+    const cfg = cloudSync.getConfig();
+    const encKey = cfg.encKey || cloudSync.generateEncKey();
+    if (!cfg.encKey) {
+      cfg.encKey = encKey;
+      cloudSync.setConfig(cfg);
+    }
+    const shareUrl = cloudSync.getFamilyShareUrl();
+    const lastSyncText = cfg.lastSyncAt ? new Date(cfg.lastSyncAt).toLocaleString('zh-CN') : '尚未同步';
+
+    return `
+      <div class="sub-nav">
+        <button class="back-btn" onclick="router.navigateBack()">‹</button>
+        <span class="nav-title">云端同步与家人共享</span>
+      </div>
+      <div style="padding:0 14px">
+        <div class="card" style="margin:0 0 16px;font-size:12px;color:var(--text-secondary);line-height:1.6">
+          数据会在你的手机本地用 <strong style="color:var(--text)">AES-256-GCM 加密</strong>后再存入你的 GitHub 私密 Gist。<br>
+          发给家人的只读链接<strong style="color:var(--accent)">不含 GitHub Token</strong>，家人打开一次并添加到主屏幕即可随时同步查看，无法修改任何数据。
+        </div>
+        <div class="form-group">
+          <label class="form-label">GitHub Token（只需 gist 权限）*</label>
+          <input class="form-input" id="sync-token" type="password" value="${util.esc(cfg.token || '')}" placeholder="ghp_... 或 github_pat_...">
+        </div>
+        <div class="form-group">
+          <label class="form-label">私密 Gist ID（留空则首次同步自动创建）</label>
+          <input class="form-input" id="sync-gist-id" value="${util.esc(cfg.gistId || '')}" placeholder="自动创建">
+        </div>
+        <div class="form-group">
+          <label class="form-label">本地加密密钥（自动生成，用于加密与家人解密）</label>
+          <input class="form-input" id="sync-enc-key" value="${util.esc(encKey)}" readonly style="font-size:13px;color:var(--text-secondary)">
+        </div>
+        <div class="form-group">
+          <div class="switch-wrap">
+            <div>
+              <div class="form-label" style="margin-bottom:2px">修改后自动同步到云端</div>
+              <div style="font-size:11px;color:var(--text-secondary)">上次同步：${util.esc(lastSyncText)}</div>
+            </div>
+            <div class="switch ${cfg.autoPush !== false ? 'on' : ''}" id="sync-autopush" onclick="syncSettingsPage.toggleAuto()"></div>
+          </div>
+        </div>
+        <button class="btn-primary" onclick="syncSettingsPage.saveAndPush()">☁️ 保存并立即同步到云端</button>
+        ${shareUrl ? `
+        <button class="btn-secondary" onclick="syncSettingsPage.copyFamilyLink()" style="width:100%;margin-top:12px;padding:13px">🔗 复制家人只读链接（发微信）</button>
+        <button class="btn-secondary" onclick="syncSettingsPage.pullNow()" style="width:100%;margin-top:10px;padding:11px;font-size:13px">⬇️ 从云端拉取覆盖本机</button>
+        ` : ''}
+      </div>`;
+  },
+
+  toggleAuto() {
+    const el = document.getElementById('sync-autopush');
+    if (el) el.classList.toggle('on');
+  },
+
+  async saveAndPush() {
+    const token = document.getElementById('sync-token').value.trim();
+    const gistId = document.getElementById('sync-gist-id').value.trim();
+    const encKey = document.getElementById('sync-enc-key').value.trim();
+    const autoPush = document.getElementById('sync-autopush').classList.contains('on');
+    if (!token) return ui.toast('请先填写 GitHub Token');
+
+    const cfg = cloudSync.getConfig();
+    cloudSync.setConfig({ ...cfg, mode: 'owner', token, gistId, encKey, autoPush });
+    const ok = await cloudSync.push(false);
+    if (ok) {
+      const container = document.getElementById('page-container');
+      container.innerHTML = this.render();
+    }
+  },
+
+  async copyFamilyLink() {
+    const url = cloudSync.getFamilyShareUrl();
+    if (!url) return ui.toast('请先同步到云端');
+    try {
+      await navigator.clipboard.writeText(url);
+      ui.toast('已复制家人只读链接！微信发给家人点开即可');
+    } catch (e) {
+      const ta = document.createElement('textarea');
+      ta.value = url;
+      ta.style.cssText = 'position:fixed;left:-9999px';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      ui.toast('已复制家人只读链接！');
+    }
+  },
+
+  async pullNow() {
+    const ok = await ui.confirm('从云端拉取', '将用云端加密数据覆盖当前手机的数据，确定继续？');
+    if (!ok) return;
+    await cloudSync.pull(false);
   }
 };
 
 router.register('profile', profilePage);
+router.register('syncSettings', syncSettingsPage);
 /**
  * 持仓全景 PWA - 应用入口
  */
 (function() {
-  // 初始化存储
+  // 初始化存储 & 检查家人只读分享链接
   storage.init();
+  const openedShareLink = cloudSync.checkIncomingShareHash();
+  cloudSync.applyBodyClass();
 
   // 注册 Service Worker
   if ('serviceWorker' in navigator) {
@@ -3642,10 +4057,16 @@ router.register('profile', profilePage);
   // 默认显示 Dashboard
   router.switchTab('dashboard');
 
-  // 自动刷新行情和汇率
+  // 自动刷新行情和汇率（只读模式先从云端拉取最新加密数据）
   window._appAutoRefresh = autoRefresh;
   window._syncTodayAutoSnapshot = autoSnapshot;
-  autoRefresh();
+  if (cloudSync.isReadOnly()) {
+    cloudSync.pull(!openedShareLink).then(function() {
+      autoRefresh();
+    });
+  } else {
+    autoRefresh();
+  }
 
   function autoRefresh() {
     var stocks = storage.getStocks();
@@ -3716,6 +4137,7 @@ router.register('profile', profilePage);
   }
 
   function autoSnapshot() {
+    if (cloudSync.isReadOnly()) return;
     var today = util.formatDate(new Date());
     var snapshots = storage.getSnapshots();
     var existingIdx = snapshots.findIndex(function(s) { return s.date === today; });
@@ -3777,6 +4199,7 @@ router.register('profile', profilePage);
 
     storage.setSnapshots(snapshots);
     console.log('[App] 自动快照已记录:', today);
+    cloudSync.schedulePush();
   }
 })();
   </script>
